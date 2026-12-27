@@ -84,11 +84,12 @@ CFLAGS_K1K = -O2 -Wall -Wextra -ffreestanding -fno-builtin -fno-tree-loop-distri
              -nostdinc -isystem libc/include -isystem $(shell $(CC_K1K) -print-file-name=include)
 LIBC_OBJ   = $(patsubst libc/src/%.c,$(BUILD)/libc/%.o,$(wildcard libc/src/*.c))
 LIBC_SYS   = $(USER_BIN)/libk1kc_sys.a
-C_PROGRAMS = chello netget warpcheck
+C_PROGRAMS = chello netget warpcheck warpinit
 
-# WARP's Ed25519 verifier is deliberately linked only into warpcheck. The
-# implementation is consumed from the WARP checkout which already stages the
-# disk, so K1K does not grow a second, drifting crypto copy.
+# WARP's Ed25519 verifier is deliberately linked only into the services that
+# verify signatures (warpcheck, warpinit). The implementation is consumed from
+# the WARP checkout which already stages the disk, so K1K does not grow a
+# second, drifting crypto copy.
 WARP_SRC := $(if $(strip $(WARP_SRC)),$(WARP_SRC),$(abspath $(CURDIR)/../WARP))
 WARP_VENDOR = $(WARP_SRC)/src/vendor
 WARP_CRYPTO = $(BUILD)/warp/monocypher.o $(BUILD)/warp/monocypher-ed25519.o
@@ -112,6 +113,10 @@ $(BUILD)/c/%: user/c/%/*.c $(BUILD)/libc/libk1kc.a $(LIBC_SYS) $(BUILD)/bearssl/
 $(BUILD)/c/warpcheck: CFLAGS_EXTRA = -I$(WARP_VENDOR)
 $(BUILD)/c/warpcheck: EXTRA_OBJ = $(WARP_CRYPTO)
 $(BUILD)/c/warpcheck: $(WARP_CRYPTO)
+
+$(BUILD)/c/warpinit: CFLAGS_EXTRA = -I$(WARP_VENDOR)
+$(BUILD)/c/warpinit: EXTRA_OBJ = $(WARP_CRYPTO)
+$(BUILD)/c/warpinit: $(WARP_CRYPTO)
 
 $(BUILD)/warp/monocypher.o: $(WARP_VENDOR)/monocypher.c $(WARP_VENDOR)/monocypher.h
 	@mkdir -p $(dir $@)
@@ -170,6 +175,7 @@ DISK_SERVICES = \
 	k1srv:K1SRV.ELF:net,?k1fs,console \
 	netget:NETGET.ELF:console,net \
 	warpcheck:WARPCHK.ELF:console,net \
+	warpinit:WARPINIT.ELF:fs,console \
 	fatwrite:FATWRITE.ELF:fs,console \
 	k1fscheck:K1FSCHK.ELF:k1fs,console
 
@@ -269,6 +275,9 @@ test: test-iso $(DISK) $(K1FS_DISK) test-fat test-k1fs
 		&& test -f $(BUILD)/k1srv-probe.ok \
 		&& grep -q 'warpcheck: signed k1k-x86_64 index: ok' $(BUILD)/serial.log \
 		&& grep -q 'warpcheck: tampered index: refused' $(BUILD)/serial.log \
+		&& grep -q 'warp-init: signed /SVC/SVC.IDX: ok' $(BUILD)/serial.log \
+		&& grep -q 'warp-init: tampered index: refused' $(BUILD)/serial.log \
+		&& grep -qE 'warp-init: verified [0-9]+/[0-9]+ services \(0 mismatches\)' $(BUILD)/serial.log \
 		&& grep -q 'fatwrite: root create/read: ok' $(BUILD)/serial.log \
 		&& grep -q 'fatwrite: mkdir/replace/rename/unlink: ok' $(BUILD)/serial.log \
 		&& grep -q 'chello: writes: ok' $(BUILD)/serial.log \

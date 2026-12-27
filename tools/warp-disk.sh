@@ -55,8 +55,38 @@ export WARP_ROOT="$B/root" WARP_PLATFORM=k1k-x86_64
 "$WARP" update >/dev/null
 for p in $PKGS; do "$WARP" install "$p" >/dev/null; done
 
+# Offline /SVC integrity index for warp-init (Desk Card #42): a deterministic
+# sorted list of every staged service image with its SHA-256 and size, signed
+# with the same throwaway key that signed the repository index. `warp sign`
+# writes <file>.sig holding the base64 Ed25519 signature over the exact bytes;
+# warp-init verifies all of it at boot before trusting /SVC.
+python3 - "$B/root/SVC" "$B/SVC.IDX" <<'EOF'
+import hashlib, os, sys
+svc_dir, out_path = sys.argv[1], sys.argv[2]
+skip = {"MANIFEST.TXT", "SVC.IDX", "SVC.SIG", "PUBKEY.HEX"}
+entries = []
+for name in os.listdir(svc_dir):
+    path = os.path.join(svc_dir, name)
+    if name in skip or not os.path.isfile(path):
+        continue
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 16), b""):
+            h.update(chunk)
+    entries.append((name, h.hexdigest(), os.path.getsize(path)))
+entries.sort()
+with open(out_path, "w", newline="\n") as out:
+    for name, digest, size in entries:
+        out.write("%s %s %d\n" % (name, digest, size))
+EOF
+"$WARP" sign "$B/SVC.IDX" "$B/priv.hex" >/dev/null
+mv "$B/SVC.IDX.sig" "$B/SVC.SIG"
+
 mcopy -i "$DISK" -o "$B/root/SVC/MANIFEST.TXT" ::/SVC/MANIFEST.TXT
 for f in "$B/root/SVC/"*; do
     [ "$(basename "$f")" = MANIFEST.TXT ] || mcopy -i "$DISK" -o "$f" "::/SVC/$(basename "$f")"   # links into the store: mcopy follows them
 done
+mcopy -i "$DISK" -o "$B/SVC.IDX" ::/SVC/SVC.IDX
+mcopy -i "$DISK" -o "$B/SVC.SIG" ::/SVC/SVC.SIG
+mcopy -i "$DISK" -o "$B/pub.hex" ::/SVC/PUBKEY.HEX
 echo "warp-disk: $(grep -vc '^#' "$B/root/SVC/MANIFEST.TXT") services staged by WARP into /SVC"
