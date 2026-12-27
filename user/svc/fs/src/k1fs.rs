@@ -1,12 +1,11 @@
 //! K1FS: the native crash-safe file system of K1OS.
 //!
-//! Slices 1-4 are here: the on-disk format, mkfs, A/B superblock mount, the
-//! pure copy-on-write allocator, the read-only path, and the mutation
-//! operations - create, mkdir, unlink and same-directory rename, each a full
-//! commit sequence. What is deliberately not here yet: the block-level FLUSH
-//! that makes a superblock publish durable on hardware, cross-directory
-//! rename, the ring-3 service and the fs protocol extensions, and everything
-//! crypto (K1FS-CRYPT).
+//! Slices 1-6 are here: the on-disk format, mkfs, A/B superblock mount, the
+//! pure copy-on-write allocator with post-commit block reclamation, the
+//! read-only path, FLUSH publish barriers, and full atomic mutations - create
+//! (with optional atomic replace), mkdir, unlink, rmdir, and same- or
+//! cross-directory rename as single CoW commit sequences. Everything crypto
+//! (K1FS-CRYPT) remains separate and opt-in for later slices.
 //!
 //! The design (docs/K1FS.ru.md) promises: A/B superblocks with generation and
 //! CRC, copy-on-write metadata, and a mount that picks the newest *valid*
@@ -61,6 +60,7 @@
 //! `tools/k1fs-test.rs` builds this file the same way `tools/fat16-test.rs`
 //! builds `fat.rs`; the ring-3 K1FS service wires it into the manifest later.
 
+use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::fat::BlockDevice;
@@ -152,8 +152,10 @@ pub enum K1fsErr {
     NotDir,
     /// The name already exists in the directory being created in.
     Exists,
-    /// The operation refuses directories (no rmdir in v1).
+    /// The operation refuses directories (no rmdir via unlink, no mixed-type overwrite).
     IsDir,
+    /// `rmdir` on a directory that still holds entries.
+    NotEmpty,
 }
 
 /// The decoded superblock header: everything mount needs to choose a root.
@@ -330,7 +332,8 @@ impl K1fs {
         let mut block = [0u8; BLOCK];
         sb.encode(&mut block);
         write_block(dev, SLOT_A_BLOCK, &block)?;
-        write_block(dev, SLOT_B_BLOCK, &block)
+        write_block(dev, SLOT_B_BLOCK, &block)?;
+        dev.flush().map_err(|_| K1fsErr::Io)
     }
 
     /// Mount: the newest valid superblock wins, ties go to slot A. A slot
@@ -419,7 +422,7 @@ impl K1fs {
             let mut raw = [0u8; BLOCK];
             read_block(dev, block, &mut raw)?;
             let mtype = meta_check(&raw, block, self.sb.generation)?;
-            self.set_used(block);
+            self.claim(block)?;
             match mtype {
                 T_INODE => {
                     let inode = inode_decode(&raw, block)?;
@@ -800,7 +803,9 @@ fn inode_decode(raw: &[u8; BLOCK], block: u64) -> Result<Inode, K1fsErr> {
             .extents
             .push(read_extent(&raw[INODE_BODY + 40 + i * 16..]));
     }
-    if size > inode.extents.iter().map(|e| e.nblocks as u64).sum::<u64>() * BLOCK as u64 {
+    if inode.ext_overflow == ROOT_NONE
+        && size > inode.extents.iter().map(|e| e.nblocks as u64).sum::<u64>() * BLOCK as u64
+    {
         return Err(K1fsErr::Corrupt(block));
     }
     Ok(inode)
@@ -918,12 +923,8 @@ impl K1fs {
             if !inode.is_dir() {
                 return Err(K1fsErr::NotDir);
             }
-            if inode.dir_first == ROOT_NONE {
-                return Err(K1fsErr::NoEnt);
-            }
-            let page = self.read_dirpage(dev, inode.dir_first)?;
-            let found = page
-                .entries
+            let entries = self.list_dir(dev, &inode)?;
+            let found = entries
                 .iter()
                 .find(|entry| entry.name.as_slice() == component.as_bytes());
             let Some(entry) = found else {
@@ -1061,11 +1062,9 @@ fn ext_encode(self_block: u64, generation: u64, next: u64, extents: &[Extent]) -
 }
 
 /// One level of the descent to a mutation's parent: an ancestor directory's
-/// inode block and the name it is listed under. The root is never a level -
-/// no entry points at it.
+/// inode block. The root is never a level - no entry points at it.
 struct Level {
     inode_block: u64,
-    name: Vec<u8>,
 }
 
 impl K1fs {
@@ -1122,7 +1121,6 @@ impl K1fs {
                 .ok_or(K1fsErr::NoEnt)?;
             levels.push(Level {
                 inode_block: current,
-                name: component.as_bytes().to_vec(),
             });
             current = entry.target;
         }
@@ -1184,11 +1182,134 @@ impl K1fs {
         Ok((blocks[0], blocks.len() as u64))
     }
 
-    /// The CoW heart of every mutation: write the parent's new page chain and
-    /// inode, then walk the ancestor levels rewriting the entry that points at
-    /// the renamed inode block, level by level, up to the root. Nothing
-    /// reachable is ever written; the returned block becomes the root the
-    /// caller commits. Children first, parents after, superblock last.
+    /// Collect the directory-page block numbers belonging to `inode` so they
+    /// can be reclaimed once a commit supersedes `inode`.
+    fn dir_page_blocks(
+        &self,
+        dev: &mut impl BlockDevice,
+        inode: &Inode,
+    ) -> Result<Vec<u64>, K1fsErr> {
+        let mut blocks = Vec::new();
+        let mut next = inode.dir_first;
+        let mut count = 0u64;
+        while next != ROOT_NONE {
+            blocks.push(next);
+            let page = self.read_dirpage(dev, next)?;
+            next = page.next;
+            count += 1;
+            if count > inode.dir_pages.max(1) {
+                return Err(K1fsErr::Corrupt(inode.dir_first));
+            }
+        }
+        Ok(blocks)
+    }
+
+    /// Collect every block exclusively owned by a regular file (its inode,
+    /// its data extents, and any EXT overflow blocks) so they can be freed
+    /// after the commit that unlinks or overwrites it.
+    fn file_blocks(
+        &self,
+        dev: &mut impl BlockDevice,
+        inode_block: u64,
+    ) -> Result<Vec<u64>, K1fsErr> {
+        let inode = self.read_inode(dev, inode_block)?;
+        let mut blocks = vec![inode_block];
+        for ext in &inode.extents {
+            if !ext.hole {
+                for b in ext.lba..ext.lba + ext.nblocks as u64 {
+                    blocks.push(b);
+                }
+            }
+        }
+        let mut next = inode.ext_overflow;
+        let mut chain = 0usize;
+        while next != ROOT_NONE {
+            blocks.push(next);
+            let mut raw = [0u8; BLOCK];
+            read_block(dev, next, &mut raw)?;
+            if meta_check(&raw, next, self.sb.generation)? != T_EXT {
+                return Err(K1fsErr::BadMeta(next));
+            }
+            let (following, more) = ext_decode(&raw, next, self.sb.total_blocks)?;
+            for ext in &more {
+                if !ext.hole {
+                    for b in ext.lba..ext.lba + ext.nblocks as u64 {
+                        blocks.push(b);
+                    }
+                }
+            }
+            next = following;
+            chain += 1;
+            if chain > 64 {
+                return Err(K1fsErr::Corrupt(inode.ext_overflow));
+            }
+        }
+        Ok(blocks)
+    }
+
+    /// Free blocks superseded by an already-committed generation. Never called
+    /// before `commit` has flushed the new superblock slot.
+    fn retire(&mut self, blocks: &[u64]) {
+        for &b in blocks {
+            self.free(b);
+        }
+    }
+
+    /// Rewrite one directory with `entries`, allocating a new page chain and
+    /// inode block, and append the replaced inode and page blocks to `retired`.
+    fn rewrite_dir(
+        &mut self,
+        dev: &mut impl BlockDevice,
+        old_block: u64,
+        old_inode: &Inode,
+        entries: &[DirEntry],
+        retired: &mut Vec<u64>,
+    ) -> Result<u64, K1fsErr> {
+        let generation = self.sb.generation + 1;
+        retired.push(old_block);
+        retired.extend(self.dir_page_blocks(dev, old_inode)?);
+        let (first, pages) = self.write_dir_chain(dev, entries)?;
+        let mut inode = old_inode.clone();
+        inode.dir_first = first;
+        inode.dir_pages = pages;
+        inode.size = entries.len() as u64;
+        let new_block = self.alloc()?;
+        write_block(dev, new_block, &inode.encode(new_block, generation))?;
+        Ok(new_block)
+    }
+
+    /// Walk up a slice of ancestor directory inode blocks (innermost last),
+    /// replacing `old_child -> new_child` at each level. Returns the final
+    /// `(orig_top, new_top)` pair (which is `(old_child, new_child)` if
+    /// `ancestors` is empty).
+    fn restitch_chain(
+        &mut self,
+        dev: &mut impl BlockDevice,
+        ancestors: &[u64],
+        mut old_child: u64,
+        mut new_child: u64,
+        retired: &mut Vec<u64>,
+    ) -> Result<(u64, u64), K1fsErr> {
+        for &anc_block in ancestors.iter().rev() {
+            let anc = self.read_inode(dev, anc_block)?;
+            let mut anc_entries = self.list_dir(dev, &anc)?;
+            let entry = anc_entries
+                .iter_mut()
+                .find(|entry| entry.target == old_child)
+                .ok_or(K1fsErr::Corrupt(anc_block))?;
+            entry.target = new_child;
+            let next_block = self.rewrite_dir(dev, anc_block, &anc, &anc_entries, retired)?;
+            old_child = anc_block;
+            new_child = next_block;
+        }
+        Ok((old_child, new_child))
+    }
+
+    /// The CoW heart of every single-branch mutation: write the parent's new
+    /// page chain and inode, then walk the ancestor levels rewriting the entry
+    /// that points at the moved inode block, level by level, up to the root.
+    /// Nothing reachable is ever written; the returned block becomes the root
+    /// the caller commits. Children first, parents after, superblock last.
     fn restitch(
         &mut self,
         dev: &mut impl BlockDevice,
@@ -1196,46 +1317,25 @@ impl K1fs {
         parent_block: u64,
         parent: &Inode,
         entries: Vec<DirEntry>,
+        retired: &mut Vec<u64>,
     ) -> Result<u64, K1fsErr> {
-        let generation = self.sb.generation + 1;
-        let (first, pages) = self.write_dir_chain(dev, &entries)?;
-        let mut inode = parent.clone();
-        inode.dir_first = first;
-        inode.dir_pages = pages;
-        inode.size = entries.len() as u64;
-        let mut new_block = self.alloc()?;
-        write_block(dev, new_block, &inode.encode(new_block, generation))?;
-        let mut old_child = parent_block;
-        for level in levels.iter().rev() {
-            let ancestor = self.read_inode(dev, level.inode_block)?;
-            let mut ancestor_entries = self.list_dir(dev, &ancestor)?;
-            let entry = ancestor_entries
-                .iter_mut()
-                .find(|entry| entry.target == old_child)
-                .ok_or(K1fsErr::Corrupt(level.inode_block))?;
-            entry.target = new_block;
-            let (first, pages) = self.write_dir_chain(dev, &ancestor_entries)?;
-            let mut ancestor_inode = ancestor.clone();
-            ancestor_inode.dir_first = first;
-            ancestor_inode.dir_pages = pages;
-            ancestor_inode.size = ancestor_entries.len() as u64;
-            let ancestor_block = self.alloc()?;
-            write_block(
-                dev,
-                ancestor_block,
-                &ancestor_inode.encode(ancestor_block, generation),
-            )?;
-            old_child = level.inode_block;
-            new_block = ancestor_block;
-        }
-        Ok(new_block)
+        let new_block = self.rewrite_dir(dev, parent_block, parent, &entries, retired)?;
+        let ancestors: Vec<u64> = levels.iter().map(|l| l.inode_block).collect();
+        let (_, new_root) =
+            self.restitch_chain(dev, &ancestors, parent_block, new_block, retired)?;
+        Ok(new_root)
     }
 
     /// Reserve the blocks a mutation may touch; NoSpc is decided here, before
     /// anything is written. The estimate is deliberately slack (six blocks per
     /// directory level: page chain, inode, ancestors' pages and inodes).
     fn reserve(&self, levels: usize, data_blocks: usize) -> Result<(), K1fsErr> {
-        let estimate = data_blocks as u64 + 2 + 6 * (levels as u64 + 1);
+        let ext_blocks = if data_blocks > INODE_EXTENTS {
+            (data_blocks - INODE_EXTENTS + EXT_EXTENTS - 1) / EXT_EXTENTS
+        } else {
+            0
+        };
+        let estimate = data_blocks as u64 + ext_blocks as u64 + 2 + 6 * (levels as u64 + 1);
         if self.free_count() < estimate {
             return Err(K1fsErr::NoSpc);
         }
@@ -1294,17 +1394,40 @@ impl K1fs {
 
     /// Create a regular file with its whole content, as one commit: data
     /// blocks, the inode, the parent's new page chain, every ancestor up to
-    /// the root, then the other superblock slot.
+    /// the root, then the other superblock slot. Refuses an existing name.
     pub fn create_file(
         &mut self,
         dev: &mut impl BlockDevice,
         path: &str,
         data: &[u8],
     ) -> Result<(), K1fsErr> {
+        self.create_file_opt(dev, path, data, false)
+    }
+
+    /// Create or atomically replace a regular file in one commit. With
+    /// `replace == true`, an existing regular file's target is swapped to the
+    /// newly written inode in the same commit and its old blocks are reclaimed
+    /// after the superblock publish flushes; replacing a directory is refused
+    /// with [`K1fsErr::IsDir`].
+    pub fn create_file_opt(
+        &mut self,
+        dev: &mut impl BlockDevice,
+        path: &str,
+        data: &[u8],
+        replace: bool,
+    ) -> Result<(), K1fsErr> {
         let (levels, parent_block, leaf) = self.descend(dev, path)?;
         let (parent, entries) = self.parent_dir(dev, parent_block)?;
-        if entries.iter().any(|entry| entry.name == leaf) {
-            return Err(K1fsErr::Exists);
+        let existing = entries.iter().find(|entry| entry.name == leaf).cloned();
+        let mut retired = Vec::new();
+        if let Some(old) = &existing {
+            if !replace {
+                return Err(K1fsErr::Exists);
+            }
+            if old.kind == 2 {
+                return Err(K1fsErr::IsDir);
+            }
+            retired.extend(self.file_blocks(dev, old.target)?);
         }
         let data_blocks = if data.len() > INLINE_MAX {
             (data.len() + BLOCK - 1) / BLOCK
@@ -1330,13 +1453,30 @@ impl K1fs {
         let child_block = self.alloc()?;
         write_block(dev, child_block, &child.encode(child_block, generation))?;
         let mut new_entries = entries;
-        new_entries.push(DirEntry {
-            name: leaf,
-            kind: 1,
-            target: child_block,
-        });
-        let new_root = self.restitch(dev, &levels, parent_block, &parent, new_entries)?;
-        self.commit(dev, new_root)
+        if existing.is_some() {
+            let entry = new_entries
+                .iter_mut()
+                .find(|entry| entry.name == leaf)
+                .expect("existing entry");
+            entry.target = child_block;
+        } else {
+            new_entries.push(DirEntry {
+                name: leaf,
+                kind: 1,
+                target: child_block,
+            });
+        }
+        let new_root = self.restitch(
+            dev,
+            &levels,
+            parent_block,
+            &parent,
+            new_entries,
+            &mut retired,
+        )?;
+        self.commit(dev, new_root)?;
+        self.retire(&retired);
+        Ok(())
     }
 
     /// Create an empty directory, same commit sequence as create_file.
@@ -1360,13 +1500,23 @@ impl K1fs {
             kind: 2,
             target: child_block,
         });
-        let new_root = self.restitch(dev, &levels, parent_block, &parent, new_entries)?;
-        self.commit(dev, new_root)
+        let mut retired = Vec::new();
+        let new_root = self.restitch(
+            dev,
+            &levels,
+            parent_block,
+            &parent,
+            new_entries,
+            &mut retired,
+        )?;
+        self.commit(dev, new_root)?;
+        self.retire(&retired);
+        Ok(())
     }
 
-    /// Remove a regular file. The inode and its data blocks are not touched:
-    /// they stop being reachable and become free space with the commit.
-    /// Directories are refused (there is no rmdir in v1).
+    /// Remove a regular file. The inode and its data blocks are not touched on
+    /// disk: they stop being reachable and become free space after the commit
+    /// flushes. Directories are refused (use [`K1fs::rmdir`]).
     pub fn unlink(&mut self, dev: &mut impl BlockDevice, path: &str) -> Result<(), K1fsErr> {
         let (levels, parent_block, leaf) = self.descend(dev, path)?;
         let (parent, entries) = self.parent_dir(dev, parent_block)?;
@@ -1377,19 +1527,59 @@ impl K1fs {
         if entry.kind == 2 {
             return Err(K1fsErr::IsDir);
         }
+        let mut retired = self.file_blocks(dev, entry.target)?;
         self.reserve(levels.len(), 0)?;
         let remaining: Vec<DirEntry> = entries
             .into_iter()
             .filter(|entry| entry.name != leaf)
             .collect();
-        let new_root = self.restitch(dev, &levels, parent_block, &parent, remaining)?;
-        self.commit(dev, new_root)
+        let new_root =
+            self.restitch(dev, &levels, parent_block, &parent, remaining, &mut retired)?;
+        self.commit(dev, new_root)?;
+        self.retire(&retired);
+        Ok(())
     }
 
-    /// Rename within one directory, as one commit. Renaming onto an existing
-    /// file replaces it (its blocks become free space); onto a directory, or
-    /// a directory onto anything, is refused. Moving between directories is
-    /// the atomic-ops slice.
+    /// Remove an empty directory in one commit. Refuses the root (`Inval`),
+    /// non-directories (`NotDir`), and non-empty directories (`NotEmpty`).
+    pub fn rmdir(&mut self, dev: &mut impl BlockDevice, path: &str) -> Result<(), K1fsErr> {
+        let (levels, parent_block, leaf) = self.descend(dev, path)?;
+        let (parent, entries) = self.parent_dir(dev, parent_block)?;
+        let entry = entries
+            .iter()
+            .find(|entry| entry.name == leaf)
+            .ok_or(K1fsErr::NoEnt)?;
+        if entry.kind != 2 {
+            return Err(K1fsErr::NotDir);
+        }
+        let victim_block = entry.target;
+        let victim = self.read_inode(dev, victim_block)?;
+        if !victim.is_dir() {
+            return Err(K1fsErr::NotDir);
+        }
+        if !self.list_dir(dev, &victim)?.is_empty() {
+            return Err(K1fsErr::NotEmpty);
+        }
+        let mut retired = vec![victim_block];
+        retired.extend(self.dir_page_blocks(dev, &victim)?);
+        self.reserve(levels.len(), 0)?;
+        let remaining: Vec<DirEntry> = entries
+            .into_iter()
+            .filter(|entry| entry.name != leaf)
+            .collect();
+        let new_root =
+            self.restitch(dev, &levels, parent_block, &parent, remaining, &mut retired)?;
+        self.commit(dev, new_root)?;
+        self.retire(&retired);
+        Ok(())
+    }
+
+    /// Rename within a directory or across directories, always as one atomic
+    /// CoW commit. Renaming a file onto an existing file swaps the target and
+    /// reclaims the overwritten file's blocks after commit (the WARP package
+    /// activation primitive). Mixed-type overwrites (`IsDir`), overwriting a
+    /// directory (`IsDir`), and moving a directory into its own subtree
+    /// (`Inval`) are refused without writing anything.
     pub fn rename(
         &mut self,
         dev: &mut impl BlockDevice,
@@ -1398,54 +1588,198 @@ impl K1fs {
     ) -> Result<(), K1fsErr> {
         let (olevels, oparent_block, oleaf) = self.descend(dev, old_path)?;
         let (nlevels, nparent_block, nleaf) = self.descend(dev, new_path)?;
-        if oparent_block != nparent_block || olevels.len() != nlevels.len() {
-            return Err(K1fsErr::Inval);
-        }
-        let (parent, entries) = self.parent_dir(dev, oparent_block)?;
-        let old_entry = entries
-            .iter()
-            .find(|entry| entry.name == oleaf)
-            .ok_or(K1fsErr::NoEnt)?;
-        if oleaf == nleaf {
+
+        // Same-directory rename: one parent, one branch to restitch.
+        if oparent_block == nparent_block {
+            let (parent, entries) = self.parent_dir(dev, oparent_block)?;
+            let old_entry = entries
+                .iter()
+                .find(|entry| entry.name == oleaf)
+                .ok_or(K1fsErr::NoEnt)?;
+            if oleaf == nleaf {
+                return Ok(());
+            }
+            let old = old_entry.clone();
+            let replacement = entries.iter().find(|entry| entry.name == nleaf).cloned();
+            if let Some(ref rep) = replacement {
+                if rep.kind == 2 || old.kind == 2 {
+                    return Err(K1fsErr::IsDir);
+                }
+            }
+            let mut retired = Vec::new();
+            if let Some(ref rep) = replacement {
+                retired.extend(self.file_blocks(dev, rep.target)?);
+            }
+            self.reserve(olevels.len(), 0)?;
+            let mut new_entries: Vec<DirEntry> = entries
+                .into_iter()
+                .filter(|entry| entry.name != oleaf)
+                .collect();
+            match replacement {
+                Some(_) => {
+                    let entry = new_entries
+                        .iter_mut()
+                        .find(|entry| entry.name == nleaf)
+                        .expect("the replacement survived the filter");
+                    entry.target = old.target;
+                }
+                None => new_entries.push(DirEntry {
+                    name: nleaf,
+                    kind: old.kind,
+                    target: old.target,
+                }),
+            }
+            let new_root = self.restitch(
+                dev,
+                &olevels,
+                oparent_block,
+                &parent,
+                new_entries,
+                &mut retired,
+            )?;
+            self.commit(dev, new_root)?;
+            self.retire(&retired);
             return Ok(());
         }
-        let old = DirEntry {
-            name: oleaf.clone(),
-            kind: old_entry.kind,
-            target: old_entry.target,
-        };
-        let replacement = entries
+
+        // Cross-directory rename: find the lowest common ancestor (LCA) of the
+        // two parent paths and rewrite both branches into one new root.
+        let mut opath: Vec<u64> = olevels.iter().map(|l| l.inode_block).collect();
+        opath.push(oparent_block);
+        let mut npath: Vec<u64> = nlevels.iter().map(|l| l.inode_block).collect();
+        npath.push(nparent_block);
+
+        let (oparent, oentries) = self.parent_dir(dev, oparent_block)?;
+        let old = oentries
             .iter()
-            .find(|entry| entry.name == nleaf)
-            .map(|entry| entry.kind);
-        if replacement == Some(2) || (old.kind == 2 && replacement.is_some()) {
-            // Mixed-type overwrite is refused either way: a directory onto
-            // an existing name, or anything onto a directory.
-            return Err(K1fsErr::IsDir);
-        }
-        let _ = &olevels;
-        self.reserve(olevels.len(), 0)?;
-        let mut new_entries: Vec<DirEntry> = entries
-            .into_iter()
-            .filter(|entry| entry.name != oleaf)
-            .collect();
-        match replacement {
-            Some(_) => {
-                // Overwrite: the name stays, the target is swapped. This is
-                // the WARP package-activation primitive.
-                let entry = new_entries
-                    .iter_mut()
-                    .find(|entry| entry.name == nleaf)
-                    .expect("the replacement survived the filter");
-                entry.target = old.target;
+            .find(|entry| entry.name == oleaf)
+            .ok_or(K1fsErr::NoEnt)?
+            .clone();
+        let (nparent, nentries) = self.parent_dir(dev, nparent_block)?;
+        let replacement = nentries.iter().find(|entry| entry.name == nleaf).cloned();
+        if let Some(ref rep) = replacement {
+            if rep.kind == 2 || old.kind == 2 {
+                return Err(K1fsErr::IsDir);
             }
-            None => new_entries.push(DirEntry {
-                name: nleaf,
-                kind: old.kind,
-                target: old.target,
-            }),
         }
-        let new_root = self.restitch(dev, &olevels, oparent_block, &parent, new_entries)?;
-        self.commit(dev, new_root)
+        // Moving a directory into itself or any of its descendants would
+        // disconnect the subtree into a cycle.
+        if old.kind == 2 && npath.contains(&old.target) {
+            return Err(K1fsErr::Inval);
+        }
+
+        let mut retired = Vec::new();
+        if let Some(ref rep) = replacement {
+            retired.extend(self.file_blocks(dev, rep.target)?);
+        }
+        self.reserve(opath.len() + npath.len(), 0)?;
+
+        // Largest shared prefix index; opath[0] == npath[0] == root_block.
+        let mut lca = 0usize;
+        while lca + 1 < opath.len() && lca + 1 < npath.len() && opath[lca + 1] == npath[lca + 1] {
+            lca += 1;
+        }
+
+        let apply_insert = |mut list: Vec<DirEntry>| -> Vec<DirEntry> {
+            if let Some(existing) = list.iter_mut().find(|e| e.name == nleaf) {
+                existing.target = old.target;
+            } else {
+                list.push(DirEntry {
+                    name: nleaf.clone(),
+                    kind: old.kind,
+                    target: old.target,
+                });
+            }
+            list
+        };
+
+        let lca_block = opath[lca];
+        let new_lca_block = if lca == npath.len() - 1 {
+            // Case B: destination parent IS the LCA (moving up the tree).
+            let o_after: Vec<DirEntry> = oentries.into_iter().filter(|e| e.name != oleaf).collect();
+            let new_oparent =
+                self.rewrite_dir(dev, oparent_block, &oparent, &o_after, &mut retired)?;
+            let (old_child, new_child) = self.restitch_chain(
+                dev,
+                &opath[lca + 1..opath.len() - 1],
+                oparent_block,
+                new_oparent,
+                &mut retired,
+            )?;
+            let mut lca_entries = apply_insert(nentries);
+            let slot = lca_entries
+                .iter_mut()
+                .find(|e| e.target == old_child)
+                .ok_or(K1fsErr::Corrupt(lca_block))?;
+            slot.target = new_child;
+            self.rewrite_dir(dev, lca_block, &nparent, &lca_entries, &mut retired)?
+        } else if lca == opath.len() - 1 {
+            // Case C: source parent IS the LCA (moving down the tree).
+            let n_after = apply_insert(nentries);
+            let new_nparent =
+                self.rewrite_dir(dev, nparent_block, &nparent, &n_after, &mut retired)?;
+            let (old_child, new_child) = self.restitch_chain(
+                dev,
+                &npath[lca + 1..npath.len() - 1],
+                nparent_block,
+                new_nparent,
+                &mut retired,
+            )?;
+            let mut lca_entries: Vec<DirEntry> =
+                oentries.into_iter().filter(|e| e.name != oleaf).collect();
+            let slot = lca_entries
+                .iter_mut()
+                .find(|e| e.target == old_child)
+                .ok_or(K1fsErr::Corrupt(lca_block))?;
+            slot.target = new_child;
+            self.rewrite_dir(dev, lca_block, &oparent, &lca_entries, &mut retired)?
+        } else {
+            // Case A: disjoint branches under LCA.
+            let o_after: Vec<DirEntry> = oentries.into_iter().filter(|e| e.name != oleaf).collect();
+            let new_oparent =
+                self.rewrite_dir(dev, oparent_block, &oparent, &o_after, &mut retired)?;
+            let (old_o, new_o) = self.restitch_chain(
+                dev,
+                &opath[lca + 1..opath.len() - 1],
+                oparent_block,
+                new_oparent,
+                &mut retired,
+            )?;
+
+            let n_after = apply_insert(nentries);
+            let new_nparent =
+                self.rewrite_dir(dev, nparent_block, &nparent, &n_after, &mut retired)?;
+            let (old_n, new_n) = self.restitch_chain(
+                dev,
+                &npath[lca + 1..npath.len() - 1],
+                nparent_block,
+                new_nparent,
+                &mut retired,
+            )?;
+
+            let lca_inode = self.read_inode(dev, lca_block)?;
+            let mut lca_entries = self.list_dir(dev, &lca_inode)?;
+            let mut patched_o = false;
+            let mut patched_n = false;
+            for e in &mut lca_entries {
+                if e.target == old_o {
+                    e.target = new_o;
+                    patched_o = true;
+                } else if e.target == old_n {
+                    e.target = new_n;
+                    patched_n = true;
+                }
+            }
+            if !patched_o || !patched_n {
+                return Err(K1fsErr::Corrupt(lca_block));
+            }
+            self.rewrite_dir(dev, lca_block, &lca_inode, &lca_entries, &mut retired)?
+        };
+
+        let (_, new_root) =
+            self.restitch_chain(dev, &opath[..lca], lca_block, new_lca_block, &mut retired)?;
+        self.commit(dev, new_root)?;
+        self.retire(&retired);
+        Ok(())
     }
 }

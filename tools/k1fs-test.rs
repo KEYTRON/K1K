@@ -652,6 +652,223 @@ fn main() {
     }
     println!("k1fs: power cut at every write of a commit keeps the old tree: ok ({writes} cuts)");
 
+    // 23. Cross-directory rename (disjoint branches, moving up to ancestor,
+    //     moving down into descendant, atomic cross-dir overwrite, UTF-8 names,
+    //     directory move + cycle refusal) plus exact live block reclamation.
+    K1fs::mkfs(&mut disk, blocks).expect("mkfs for slice 6");
+    let mut fs = K1fs::mount(&mut disk, blocks).expect("mount for slice 6");
+    fs.init_root(&mut disk).expect("init root");
+    fs.mkdir(&mut disk, "/stage").expect("mkdir stage");
+    fs.mkdir(&mut disk, "/stage/pkg-1.2.3")
+        .expect("mkdir stage/pkg");
+    fs.mkdir(&mut disk, "/active").expect("mkdir active");
+    fs.mkdir(&mut disk, "/active/bin")
+        .expect("mkdir active/bin");
+    fs.create_file(
+        &mut disk,
+        "/stage/pkg-1.2.3/k1k-service-UTF8-тест.elf",
+        b"new-version-payload",
+    )
+    .expect("create staged");
+    fs.create_file(&mut disk, "/active/bin/current.elf", b"old-version")
+        .expect("create active");
+
+    // 23a. Disjoint branches + atomic overwrite (WARP staging -> active).
+    fs.rename(
+        &mut disk,
+        "/stage/pkg-1.2.3/k1k-service-UTF8-тест.elf",
+        "/active/bin/current.elf",
+    )
+    .expect("cross-dir rename overwrite");
+    assert!(matches!(
+        fs.lookup(&mut disk, "/stage/pkg-1.2.3/k1k-service-UTF8-тест.elf"),
+        Err(K1fsErr::NoEnt)
+    ));
+    let cur = fs
+        .lookup(&mut disk, "/active/bin/current.elf")
+        .expect("active resolves");
+    let mut out = vec![0u8; cur.size as usize];
+    fs.read_file(&mut disk, &cur, 0, &mut out)
+        .expect("read active");
+    assert_eq!(&out, b"new-version-payload");
+
+    // 23b. Move UP to ancestor (Case B: nparent is LCA) and DOWN into descendant (Case C).
+    fs.rename(&mut disk, "/active/bin/current.elf", "/active/top.elf")
+        .expect("move up to ancestor");
+    assert!(matches!(
+        fs.lookup(&mut disk, "/active/bin/current.elf"),
+        Err(K1fsErr::NoEnt)
+    ));
+    fs.rename(&mut disk, "/active/top.elf", "/active/bin/down.elf")
+        .expect("move down into descendant");
+    let down = fs
+        .lookup(&mut disk, "/active/bin/down.elf")
+        .expect("down resolves");
+    assert_eq!(down.size, 19);
+
+    // 23c. Move a directory across branches and refuse a cycle.
+    fs.create_file(&mut disk, "/stage/pkg-1.2.3/note.txt", b"inside")
+        .expect("create note");
+    assert!(
+        matches!(
+            fs.rename(&mut disk, "/stage", "/stage/pkg-1.2.3/loop"),
+            Err(K1fsErr::Inval)
+        ),
+        "moving a directory into its own subtree must be refused"
+    );
+    fs.rename(&mut disk, "/stage/pkg-1.2.3", "/active/moved-pkg")
+        .expect("move dir across branches");
+    assert!(matches!(
+        fs.lookup(&mut disk, "/stage/pkg-1.2.3"),
+        Err(K1fsErr::NoEnt)
+    ));
+    let note = fs
+        .lookup(&mut disk, "/active/moved-pkg/note.txt")
+        .expect("moved dir keeps its children");
+    assert_eq!(note.size, 6);
+
+    // 23d. create_file_opt with replace=true swaps atomically and refuses dirs.
+    fs.create_file_opt(
+        &mut disk,
+        "/active/moved-pkg/note.txt",
+        b"replaced-inline",
+        true,
+    )
+    .expect("replace file");
+    assert!(
+        matches!(
+            fs.create_file_opt(&mut disk, "/active/moved-pkg", b"x", true),
+            Err(K1fsErr::IsDir)
+        ),
+        "replace onto a directory must be IsDir"
+    );
+    let rep = fs
+        .lookup(&mut disk, "/active/moved-pkg/note.txt")
+        .expect("replaced file");
+    let mut rbuf = vec![0u8; rep.size as usize];
+    fs.read_file(&mut disk, &rep, 0, &mut rbuf)
+        .expect("read replaced");
+    assert_eq!(&rbuf, b"replaced-inline");
+
+    // 23e. rmdir: refuses non-empty, regular file, root; succeeds on empty dir.
+    assert!(matches!(
+        fs.rmdir(&mut disk, "/active/moved-pkg"),
+        Err(K1fsErr::NotEmpty)
+    ));
+    assert!(matches!(
+        fs.rmdir(&mut disk, "/active/moved-pkg/note.txt"),
+        Err(K1fsErr::NotDir)
+    ));
+    assert!(matches!(fs.rmdir(&mut disk, "/"), Err(K1fsErr::Inval)));
+    fs.unlink(&mut disk, "/active/moved-pkg/note.txt")
+        .expect("unlink note");
+    fs.rmdir(&mut disk, "/active/moved-pkg")
+        .expect("rmdir empty moved-pkg");
+    fs.rmdir(&mut disk, "/stage").expect("rmdir empty stage");
+    assert!(matches!(
+        fs.lookup(&mut disk, "/stage"),
+        Err(K1fsErr::NoEnt)
+    ));
+
+    // Verify in-memory free_count matches a clean remount scan bit-for-bit!
+    let live_free = fs.free_count();
+    let remounted = K1fs::mount(&mut disk, blocks).expect("remount after slice 6");
+    assert_eq!(
+        live_free,
+        remounted.free_count(),
+        "post-commit reclamation must match a fresh mount scan exactly"
+    );
+    println!("k1fs: cross-dir rename, replace, rmdir and live reclamation: ok");
+
+    // 24. Power cut at every single write of a cross-directory rename overwrite!
+    K1fs::mkfs(&mut disk, blocks).expect("mkfs for cross-dir crash test");
+    let mut fs = K1fs::mount(&mut disk, blocks).expect("mount for cross-dir crash test");
+    fs.init_root(&mut disk).expect("init root");
+    fs.mkdir(&mut disk, "/src").expect("mkdir src");
+    fs.mkdir(&mut disk, "/dst").expect("mkdir dst");
+    fs.create_file(&mut disk, "/src/pkg.new", b"fresh-bytes")
+        .expect("seed src");
+    fs.create_file(&mut disk, "/dst/pkg.cur", b"prior-bytes")
+        .expect("seed dst");
+    let gen_before = fs.sb.generation;
+    disk.0
+        .seek(SeekFrom::Start(0))
+        .expect("rewind for cross-dir snapshot");
+    let mut snap2 = Vec::new();
+    disk.0.read_to_end(&mut snap2).expect("cross-dir snapshot");
+
+    let xwrites = {
+        let mut cd = CountingDisk {
+            file: restore(&image, &snap2),
+            writes: 0,
+        };
+        let mut fs = K1fs::mount(&mut cd, blocks).expect("counting mount");
+        fs.rename(&mut cd, "/src/pkg.new", "/dst/pkg.cur")
+            .expect("counting cross-dir rename");
+        cd.writes
+    };
+    for cut in 0..xwrites {
+        let mut fd = FaultDisk {
+            file: restore(&image, &snap2),
+            cut,
+        };
+        let mut fs = K1fs::mount(&mut fd, blocks).expect("fault mount");
+        assert!(
+            fs.rename(&mut fd, "/src/pkg.new", "/dst/pkg.cur").is_err(),
+            "cut at write {cut} must abort cross-dir rename"
+        );
+        let mut chk = Disk(
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&image)
+                .expect("reopen"),
+        );
+        let m = K1fs::mount(&mut chk, blocks).expect("mount after cross-dir cut");
+        assert_eq!(m.sb.generation, gen_before);
+        let s = m
+            .lookup(&mut chk, "/src/pkg.new")
+            .expect("src still exists");
+        let d = m
+            .lookup(&mut chk, "/dst/pkg.cur")
+            .expect("dst still exists");
+        let mut sb = [0u8; 11];
+        let mut db = [0u8; 11];
+        m.read_file(&mut chk, &s, 0, &mut sb).expect("read src");
+        m.read_file(&mut chk, &d, 0, &mut db).expect("read dst");
+        assert_eq!(&sb, b"fresh-bytes");
+        assert_eq!(&db, b"prior-bytes");
+    }
+    println!(
+        "k1fs: power cut at every write of cross-dir rename keeps old tree: ok ({xwrites} cuts)"
+    );
+
+    // 25. Multi-page directory: >1 page of entries (>4000 B of records) must
+    //     all resolve via lookup() and survive remount.
+    K1fs::mkfs(&mut disk, blocks).expect("mkfs for multipage dir");
+    let mut fs = K1fs::mount(&mut disk, blocks).expect("mount for multipage dir");
+    fs.init_root(&mut disk).expect("init root");
+    fs.mkdir(&mut disk, "/many").expect("mkdir many");
+    for i in 0..110u32 {
+        let path = format!("/many/entry-long-utf8-name-{i:03}.txt");
+        fs.create_file(&mut disk, &path, format!("v{i}").as_bytes())
+            .expect("create many entry");
+    }
+    let fs = K1fs::mount(&mut disk, blocks).expect("remount multipage dir");
+    let many = fs.lookup(&mut disk, "/many").expect("lookup /many");
+    assert!(many.dir_pages >= 2, "must span at least two dir pages");
+    let last = fs
+        .lookup(&mut disk, "/many/entry-long-utf8-name-109.txt")
+        .expect("lookup entry on page 2+");
+    let mut vbuf = [0u8; 4];
+    fs.read_file(&mut disk, &last, 0, &mut vbuf)
+        .expect("read last entry");
+    assert_eq!(&vbuf, b"v109");
+    println!(
+        "k1fs: multi-page directory lookup ({} pages, 110 entries): ok",
+        many.dir_pages
+    );
+
     println!("k1fs: all superblock, allocator, metadata and mutation checks passed");
 }
 
