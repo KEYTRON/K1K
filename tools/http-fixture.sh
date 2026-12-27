@@ -12,8 +12,7 @@ start)
     echo K1K-NET-OK > "$dir/httpd/k1k-net.txt"
     # RFC 8032 section 7.1 fixture key; it is never a release credential.
     printf '%s' '{"k1k-demo":{"builds":{"k1k-x86_64":{"version":"0.1"}}}}' > "$dir/httpd/warp-index.json"
-    printf '%s
-' 'i03jou7Hf06WSC1bKILZBDCU6ahEJneu5oR453BU6dxMRytG/P/XyZaadiydPKR7zzzF/f9yMVJZ2mihIt9hDQ==' > "$dir/httpd/warp-index.json.sig"
+    printf '%s\n' 'i03jou7Hf06WSC1bKILZBDCU6ahEJneu5oR453BU6dxMRytG/P/XyZaadiydPKR7zzzF/f9yMVJZ2mihIt9hDQ==' > "$dir/httpd/warp-index.json.sig"
     mkdir -p "$dir/httpd/sub"
     echo K1K-REDIR-OK > "$dir/httpd/sub/index.html"
     # A real signed two-version WARP repository for the native warp client:
@@ -67,7 +66,7 @@ def encode(P):
     bits = [(y >> i) & 1 for i in range(255)] + [x & 1]
     return bytes(sum(bits[i * 8 + j] << j for j in range(8)) for i in range(32))
 
-SEED = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+SEED = bytes.fromhex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
 
 def expand(seed):
     h = hashlib.sha512(seed).digest()
