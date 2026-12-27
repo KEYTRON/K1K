@@ -29,6 +29,14 @@ const CAT_PREVIEW: usize = 4096;
 /// the path and request header.  Leave ample room for both, and refuse a
 /// larger copy rather than growing the shell heap without bound.
 const COPY_LIMIT: usize = 65_000;
+/// How much of a file `head` and `wc` read. Both work on text, and the
+/// client buffer is 16 pages, so a bounded read is what keeps the shell heap
+/// from growing with the file.
+const TEXT_LIMIT: usize = 16_384;
+/// Bytes read from each WARP state file.
+const WARP_LIMIT: usize = 4_096;
+/// Pages of the shared buffer `resolve` registers with `net`.
+const NET_PAGES: usize = 2;
 
 struct Term {
     console: Cap,
@@ -86,6 +94,7 @@ fn main() -> ! {
     };
     let fs = granted("fs");
     let k1fs = granted("k1fs");
+    let net = granted("net");
     let term = Term { console };
     log!("shell online (ring 3, task {})", info().task_id);
     term.line("");
@@ -102,7 +111,7 @@ fn main() -> ! {
         match msg.words[0] as u8 {
             b'\n' | b'\r' => {
                 term.put("\n");
-                run(&term, fs, k1fs, &mut cwd, line.trim());
+                run(&term, fs, k1fs, net, &mut cwd, line.trim());
                 line.clear();
                 term.put(PROMPT);
             }
@@ -141,7 +150,14 @@ fn two_paths(rest: &str) -> Option<(&str, &str)> {
     }
 }
 
-fn run(term: &Term, fs: Option<Cap>, k1fs: Option<Cap>, cwd: &mut String, line: &str) {
+fn run(
+    term: &Term,
+    fs: Option<Cap>,
+    k1fs: Option<Cap>,
+    net: Option<Cap>,
+    cwd: &mut String,
+    line: &str,
+) {
     let (cmd, rest) = split_word(line);
     match cmd {
         "" => {}
@@ -225,6 +241,17 @@ fn run(term: &Term, fs: Option<Cap>, k1fs: Option<Cap>, cwd: &mut String, line: 
             let h = heap_stats();
             term.line(&format!("heap: {} B in {} block(s)", h.in_use, h.live));
         }
+        "ps" => ps(term),
+        "free" => {
+            let h = heap_stats();
+            let tasks = k1k_rt::task_list();
+            term.line(&format!("heap: {} B in {} block(s)", h.in_use, h.live));
+            term.line(&format!("tasks: {}", tasks.len()));
+        }
+        "head" => head(term, fs, k1fs, cwd, rest),
+        "wc" => wc(term, fs, k1fs, cwd, rest),
+        "warp" => warp(term, k1fs, rest),
+        "resolve" => resolve_cmd(term, net, rest),
         "ver" => term.line(&format!(
             "K1K {} - shell, task {}",
             env!("CARGO_PKG_VERSION"),
@@ -254,9 +281,226 @@ fn help(term: &Term) {
     term.line("uname                print system information");
     term.line("uptime               time since boot");
     term.line("mem                  heap of this shell");
+    term.line("ps                   list the tasks the kernel reports");
+    term.line("free                 heap of this shell and the task count");
+    term.line("head <path> [n]      first n lines of a file (default 10)");
+    term.line("wc <path>            lines, words and bytes of a file");
+    term.line("warp [list|status]   WARP packages on the K1FS volume");
+    term.line("resolve <host>       resolve a hostname through net");
     term.line("ver                  version and task id");
     term.line("clear                clear the terminal");
     term.line("echo <text>          print text");
+}
+
+/// `ps`: every task the kernel is willing to name.
+fn ps(term: &Term) {
+    let tasks = k1k_rt::task_list();
+    if tasks.is_empty() {
+        term.line("ps: the kernel reported no tasks");
+        return;
+    }
+    term.line("PID  STATE  CPU  TYPE  NAME");
+    for t in &tasks {
+        let state = match t.state {
+            0 => "ready",
+            1 => "run",
+            2 => "block",
+            3 => "sleep",
+            _ => "dead",
+        };
+        let cpu = match t.cpu {
+            Some(c) => format!("{}", c),
+            None => String::from("-"),
+        };
+        term.line(&format!(
+            "{:<4} {:<6} {:<4} {:<5} {}",
+            t.id,
+            state,
+            cpu,
+            if t.is_user { "user" } else { "kern" },
+            t.name_str()
+        ));
+    }
+}
+
+/// Text of one file, or a report. Both `head` and `wc` work on this.
+fn read_text(
+    term: &Term,
+    fs: Option<Cap>,
+    k1fs: Option<Cap>,
+    command: &str,
+    path: &Resolved,
+) -> Option<Vec<u8>> {
+    let result = with_vol(term, fs, k1fs, path.volume, |c| {
+        read_up_to(c, &path.native, TEXT_LIMIT)
+    });
+    match result {
+        Some(Ok(preview)) => Some(preview.bytes),
+        Some(Err(e)) => {
+            report_io(term, command, &path.virtual_path, e);
+            None
+        }
+        None => None,
+    }
+}
+
+fn head(term: &Term, fs: Option<Cap>, k1fs: Option<Cap>, cwd: &str, rest: &str) {
+    let (name, count) = split_word(rest);
+    if name.is_empty() {
+        term.line("usage: head <path> [n]");
+        return;
+    }
+    let n = if count.is_empty() {
+        10
+    } else {
+        match count.parse::<usize>() {
+            Ok(n) => n,
+            Err(_) => {
+                term.line("usage: head <path> [n]");
+                return;
+            }
+        }
+    };
+    let Some(path) = path_or_report(term, "head", cwd, name) else {
+        return;
+    };
+    let Some(bytes) = read_text(term, fs, k1fs, "head", &path) else {
+        return;
+    };
+    let mut shown = 0usize;
+    let mut line = String::new();
+    for &b in &bytes {
+        if b == b'\n' {
+            term.put(&line);
+            term.put("\n");
+            line.clear();
+            shown += 1;
+            if shown >= n {
+                return;
+            }
+        } else if (0x20..=0x7e).contains(&b) || b == b'\t' {
+            line.push(b as char);
+        } else {
+            line.push('.');
+        }
+    }
+    if !line.is_empty() && shown < n {
+        term.line(&line);
+    }
+}
+
+fn wc(term: &Term, fs: Option<Cap>, k1fs: Option<Cap>, cwd: &str, rest: &str) {
+    let Some(path) = required_path(term, "wc", cwd, rest) else {
+        return;
+    };
+    let Some(bytes) = read_text(term, fs, k1fs, "wc", &path) else {
+        return;
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let lines = text.bytes().filter(|b| *b == b'\n').count()
+        + usize::from(!text.is_empty() && !text.ends_with('\n'));
+    let words = text.split_whitespace().count();
+    term.line(&format!(
+        "{} {} {} {}",
+        lines,
+        words,
+        bytes.len(),
+        path.virtual_path
+    ));
+}
+
+/// One file of the WARP store on K1FS, or nothing when it is not there.
+fn warp_file(client: &FileClient, path: &str) -> Option<Vec<u8>> {
+    read_up_to(client, path, WARP_LIMIT).ok().map(|p| p.bytes)
+}
+
+fn warp(term: &Term, k1fs: Option<Cap>, rest: &str) {
+    let mode = if rest.is_empty() { "status" } else { rest };
+    if mode != "list" && mode != "status" {
+        term.line("usage: warp [list|status]");
+        return;
+    }
+    let Some(ep) = k1fs else {
+        term.line("warp: no 'k1fs' capability in my manifest entry");
+        return;
+    };
+    let mut client = match FileClient::new(ep, CLIENT_PAGES) {
+        Ok(c) => c,
+        Err(e) => {
+            term.line(&format!("warp: cannot reach the k1fs service: {:?}", e));
+            return;
+        }
+    };
+    let active = warp_file(&client, "/warp/active");
+    let pending = warp_file(&client, "/warp/pending");
+    let trial = warp_file(&client, "/warp/boot-trial.txt");
+    client.disconnect();
+    if active.is_none() && pending.is_none() && trial.is_none() {
+        term.line("warp: no packages installed");
+        return;
+    }
+    term.line("warp: packages");
+    for (label, data) in [("active", &active), ("pending", &pending)] {
+        let text = data
+            .as_ref()
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .unwrap_or_default();
+        let mut any = false;
+        for entry in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            term.line(&format!("  {}: {}", label, entry));
+            any = true;
+        }
+        if !any {
+            term.line(&format!("  {}: (none)", label));
+        }
+    }
+    if let Some(bytes) = &trial {
+        let text = String::from_utf8_lossy(bytes);
+        for entry in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            term.line(&format!("  trial: {}", entry));
+        }
+    }
+}
+
+/// Ask `net` to resolve a name: register a shared buffer, say where the
+/// reply goes, then send one RESOLVE.
+fn net_resolve(net: Cap, host: &str) -> Option<[u8; 4]> {
+    use k1k_rt::{ep_create, mem_create, mem_map, netproto, rights, send_cap};
+    let mem = mem_create(NET_PAGES).ok()?;
+    let buf = mem_map(mem, true).ok()?;
+    let reply = ep_create().ok()?;
+    send_cap(
+        net,
+        mem,
+        rights::MAP_READ | rights::MAP_WRITE,
+        netproto::REGISTER_BUF | ((NET_PAGES as u64) << 32),
+    )
+    .ok()?;
+    send_cap(net, reply, rights::SEND, netproto::SET_REPLY).ok()?;
+    let len = host.len().min(253);
+    unsafe { core::ptr::copy_nonoverlapping(host.as_ptr(), buf, len) };
+    k1k_rt::send(net, netproto::RESOLVE, 0, len as u64).ok()?;
+    let m = k1k_rt::recv(reply).ok()?;
+    (m.words[0] == netproto::STATUS_OK).then(|| (m.words[1] as u32).to_be_bytes())
+}
+
+fn resolve_cmd(term: &Term, net: Option<Cap>, rest: &str) {
+    let (host, extra) = split_word(rest);
+    if host.is_empty() || !extra.is_empty() {
+        term.line("usage: resolve <host>");
+        return;
+    }
+    let Some(net) = net else {
+        term.line("resolve: net capability not granted");
+        return;
+    };
+    match net_resolve(net, host) {
+        Some(ip) => term.line(&format!(
+            "{} -> {}.{}.{}.{}",
+            host, ip[0], ip[1], ip[2], ip[3]
+        )),
+        None => term.line("resolve: failed"),
+    }
 }
 
 fn required_path<'a>(term: &Term, command: &str, cwd: &str, rest: &'a str) -> Option<Resolved> {

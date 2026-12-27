@@ -177,7 +177,7 @@ test-libc:
 DISK_SERVICES = \
 	hello:HELLO.ELF:fs \
 	flaky:FLAKY.EOF:- \
-	sh:SH.ELF:fs,?k1fs,tty,console \
+	sh:SH.ELF:fs,?k1fs,?net,tty,console \
 	chello:CHELLO.ELF:fs,console \
 	k1srv:K1SRV.ELF:net,?k1fs,console \
 	netget:NETGET.ELF:console,net \
@@ -277,6 +277,8 @@ test: test-iso $(DISK) $(K1FS_DISK) test-fat test-k1fs
 		&& grep -q 'sh\] shell online' $(BUILD)/serial.log \
 		&& grep -q 'chello: /README.TXT says "K1K disk image' $(BUILD)/serial.log \
 		&& grep -q 'net\] ping 10.0.2.2: reply' $(BUILD)/serial.log \
+		&& grep -qE 'net\] ping 10\.0\.2\.2: reply, [0-9]+ bytes, [0-9]+ us' $(BUILD)/serial.log \
+		&& grep -q 'net\] dns: k1k.test is 10.0.2.2' $(BUILD)/serial.log \
 		&& grep -q 'net\] dhcp: leased 10.0.2.15' $(BUILD)/serial.log \
 		&& grep -q 'net\] virtio-net MSI-X bound' $(BUILD)/serial.log \
 		&& grep -q 'net\] route/reassembly self-test: ok' $(BUILD)/serial.log \

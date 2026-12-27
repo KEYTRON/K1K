@@ -764,6 +764,73 @@ pub fn info() -> Info {
     }
 }
 
+/// `SYS_TASK_LIST`: packed 32-byte task records into a caller buffer.
+pub const SYS_TASK_LIST: u64 = 32;
+/// Bytes in one packed task record.
+pub const TASK_INFO_BYTES: usize = 32;
+/// Most records one call may ask for.
+pub const TASK_LIST_MAX: usize = 128;
+
+/// One task, as the kernel reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskInfo {
+    pub id: u32,
+    /// 0 = Ready, 1 = Running, 2 = Blocked, 3 = Sleeping, 4 = Dead.
+    pub state: u8,
+    pub is_user: bool,
+    /// The CPU the task is on, or `None` when it is on none.
+    pub cpu: Option<u32>,
+    /// The task name, NUL-padded.
+    pub name: [u8; 24],
+}
+
+impl TaskInfo {
+    /// The name as text, without its NUL padding.
+    pub fn name_str(&self) -> &str {
+        let end = self
+            .name
+            .iter()
+            .position(|b| *b == 0)
+            .unwrap_or(self.name.len());
+        core::str::from_utf8(&self.name[..end]).unwrap_or("")
+    }
+}
+
+/// Every live task the kernel is willing to name. Empty when the call fails.
+pub fn task_list() -> alloc::vec::Vec<TaskInfo> {
+    let mut buf = [0u8; TASK_INFO_BYTES * TASK_LIST_MAX];
+    let n = syscall(
+        SYS_TASK_LIST,
+        buf.as_mut_ptr() as u64,
+        TASK_LIST_MAX as u64,
+        0,
+        0,
+    );
+    let mut out = alloc::vec::Vec::new();
+    if n <= 0 {
+        return out;
+    }
+    let n = (n as usize).min(TASK_LIST_MAX);
+    for i in 0..n {
+        let r = &buf[i * TASK_INFO_BYTES..(i + 1) * TASK_INFO_BYTES];
+        let mut name = [0u8; 24];
+        name.copy_from_slice(&r[8..32]);
+        let cpu = u16::from_le_bytes([r[6], r[7]]);
+        out.push(TaskInfo {
+            id: u32::from_le_bytes([r[0], r[1], r[2], r[3]]),
+            state: r[4],
+            is_user: r[5] & 1 != 0,
+            cpu: if cpu == 0xFFFF {
+                None
+            } else {
+                Some(cpu as u32)
+            },
+            name,
+        });
+    }
+    out
+}
+
 /// Fixed-size formatting buffer so `log!` needs no allocator.
 pub struct LogBuf {
     buf: [u8; 512],

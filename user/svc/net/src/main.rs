@@ -26,6 +26,16 @@ use virtio::Nic;
 const DEVICE: Cap = Cap(0);
 const RECV_NS: u64 = 10_000_000_000;
 const DNS_NS: u64 = 1_500_000_000;
+/// The host-side fixture resolver (tools/fixture-server.py) answers the
+/// k1k.test zone on this UDP port of the gateway.
+const FIXTURE_DNS_PORT: u16 = 18793;
+
+/// Whether the name belongs to the local fixture zone.
+fn is_fixture_name(name: &str) -> bool {
+    let n = name.trim_end_matches('.').as_bytes();
+    n.eq_ignore_ascii_case(b"k1k.test")
+        || (n.len() > 9 && n[n.len() - 9..].eq_ignore_ascii_case(b".k1k.test"))
+}
 
 fn main() -> ! {
     let info = match dev_info(DEVICE) {
@@ -138,19 +148,32 @@ fn main() -> ! {
     net.send_echo(gateway, 1);
     let sent = uptime_ns();
     let mut pinged = false;
+    let mut spins = 0u32;
     while !pinged && uptime_ns() - sent < 3_000_000_000 {
         if let Event::EchoReply { len, .. } = net.poll() {
+            // The nanosecond clock, not the tick counter: sleeping a
+            // millisecond before the answer lands would add a whole tick to
+            // whatever RTT is being measured.
+            let rtt_ns = uptime_ns().saturating_sub(sent);
             log!(
-                "ping {}.{}.{}.{}: reply, {} bytes",
+                "ping {}.{}.{}.{}: reply, {} bytes, {} us",
                 gateway[0],
                 gateway[1],
                 gateway[2],
                 gateway[3],
-                len
+                len,
+                (rtt_ns / 1000).max(1)
             );
             pinged = true;
         }
-        sleep_ms(1);
+        // Spin-yield first, so the reply is taken as soon as it arrives and the
+        // measured RTT is the real one; sleep only once it is clearly slow.
+        if spins < 4096 {
+            spins += 1;
+            k1k_rt::yield_now();
+        } else {
+            sleep_ms(1);
+        }
     }
     if !pinged {
         log!("ping: no reply");
@@ -169,7 +192,14 @@ fn main() -> ! {
         None => log!("dns: no answer for keytron-prime.org"),
     }
 
-    serve(&mut net, lease.dns, irq_notify)
+    // The local fixture zone: tools/fixture-server.py answers on UDP 18793 of
+    // the gateway. A boot without it (an offline K1OS image) is not fatal.
+    match dns::resolve_port(&mut net, gateway, FIXTURE_DNS_PORT, "k1k.test") {
+        Some(a) => log!("dns: k1k.test is {}.{}.{}.{}", a[0], a[1], a[2], a[3]),
+        None => log!("dns: no local fixture answer for k1k.test"),
+    }
+
+    serve(&mut net, lease.dns, gateway, irq_notify)
 }
 
 /// Slot 0 is the device, slot 1 the request endpoint.
@@ -250,6 +280,7 @@ struct AcceptWaiter {
 struct DnsActive {
     client: usize,
     server: stack::Ip,
+    port: u16,
     packet: Vec<u8>,
     attempts: u8,
     deadline: u64,
@@ -258,6 +289,7 @@ struct DnsActive {
 struct Service<'a> {
     net: &'a mut Stack,
     dns_server: stack::Ip,
+    gateway: stack::Ip,
     pool: TcpPool,
     udp: UdpPool,
     irq_notify: Option<Cap>,
@@ -267,10 +299,16 @@ struct Service<'a> {
 }
 
 impl<'a> Service<'a> {
-    fn new(net: &'a mut Stack, dns_server: stack::Ip, irq_notify: Option<Cap>) -> Service<'a> {
+    fn new(
+        net: &'a mut Stack,
+        dns_server: stack::Ip,
+        gateway: stack::Ip,
+        irq_notify: Option<Cap>,
+    ) -> Service<'a> {
         Service {
             net,
             dns_server,
+            gateway,
             pool: TcpPool::new(),
             udp: UdpPool::new(),
             irq_notify,
@@ -391,7 +429,11 @@ impl<'a> Service<'a> {
 
     fn on_udp(&mut self, src: stack::Ip, sport: u16, dport: u16, off: usize, len: usize) {
         // DNS answers belong to the resolver, not to a UDP socket.
-        if sport == 53 && dport == dns::PORT && self.dns.is_some() {
+        if self
+            .dns
+            .as_ref()
+            .is_some_and(|active| sport == active.port && dport == dns::PORT)
+        {
             let answer = {
                 let Some(active) = self.dns.as_ref() else {
                     return;
@@ -446,7 +488,7 @@ impl<'a> Service<'a> {
         }
         if retry && let Some(active) = self.dns.as_ref() {
             self.net
-                .send_udp(active.server, dns::PORT, 53, &active.packet);
+                .send_udp(active.server, dns::PORT, active.port, &active.packet);
         }
         if let Some(client) = expired {
             self.finish_resolve(client, netproto::STATUS_ERR, 0);
@@ -480,10 +522,17 @@ impl<'a> Service<'a> {
                 self.reply_client(idx, netproto::STATUS_ERR, 0, 0);
                 continue;
             };
-            self.net.send_udp(self.dns_server, dns::PORT, 53, &packet);
+            // The fixture zone lives on the gateway's own resolver port, so
+            // both sh and libc resolve k1k.test through it.
+            let (server, port) = match core::str::from_utf8(&name) {
+                Ok(text) if is_fixture_name(text) => (self.gateway, FIXTURE_DNS_PORT),
+                _ => (self.dns_server, 53),
+            };
+            self.net.send_udp(server, dns::PORT, port, &packet);
             self.dns = Some(DnsActive {
                 client: idx,
-                server: self.dns_server,
+                server,
+                port,
                 packet,
                 attempts: 1,
                 deadline: now.saturating_add(DNS_NS),
@@ -1097,8 +1146,8 @@ impl<'a> Service<'a> {
 }
 
 /// Answer ARP and ping, and serve TCP/UDP/DNS requests for multiple clients.
-fn serve(net: &mut Stack, dns_server: stack::Ip, irq_notify: Option<Cap>) -> ! {
-    Service::new(net, dns_server, irq_notify).run()
+fn serve(net: &mut Stack, dns_server: stack::Ip, gateway: stack::Ip, irq_notify: Option<Cap>) -> ! {
+    Service::new(net, dns_server, gateway, irq_notify).run()
 }
 
 k1k_rt::main!(main);

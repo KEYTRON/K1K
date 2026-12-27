@@ -45,6 +45,13 @@ pub const SYS_CONSOLE_WRITE: u64 = 28;
 pub const SYS_DEV_CONFIG: u64 = 29;
 pub const SYS_CLOCK_REALTIME: u64 = 30;
 pub const SYS_GETRANDOM: u64 = 31;
+pub const SYS_TASK_LIST: u64 = 32;
+
+/// Bytes in one `SYS_TASK_LIST` record.
+pub const TASK_INFO_BYTES: usize = 32;
+/// Most records one call may ask for: 128 × 32 = 4096 bytes, which is what
+/// `user_range_ok` allows in one go.
+const MAX_TASK_ENTRIES: u64 = 128;
 
 pub const EPERM: i64 = -1;
 pub const EAGAIN: i64 = -2;
@@ -736,6 +743,41 @@ fn sys_info(buf: u64) -> i64 {
     }
 }
 
+/// Copy up to `cap` packed task records into the caller's buffer and return
+/// how many were written.
+///
+/// One record is 32 bytes: `[0..4]` id (u32), `[4]` state, `[5]` flags
+/// (bit 0 = ring 3), `[6..8]` cpu (u16, 0xFFFF if none), `[8..32]` name
+/// (NUL-padded UTF-8).
+fn sys_task_list(buf: u64, cap: u64) -> i64 {
+    if cap == 0 || cap > MAX_TASK_ENTRIES {
+        return EINVAL;
+    }
+    let snapshots = sched::task_snapshots();
+    let n = snapshots.len().min(cap as usize);
+    let mut out = Vec::with_capacity(n * TASK_INFO_BYTES);
+    for s in snapshots.iter().take(n) {
+        out.extend_from_slice(&s.id.to_le_bytes());
+        out.push(s.state);
+        out.push(if s.is_user { 1 } else { 0 });
+        let cpu = if s.cpu >= 0xFFFF {
+            0xFFFFu16
+        } else {
+            s.cpu as u16
+        };
+        out.extend_from_slice(&cpu.to_le_bytes());
+        let name = s.name.as_bytes();
+        let take = name.len().min(24);
+        let mut field = [0u8; 24];
+        field[..take].copy_from_slice(&name[..take]);
+        out.extend_from_slice(&field);
+    }
+    match copy_to_user(buf, &out) {
+        Ok(()) => n as i64,
+        Err(e) => e,
+    }
+}
+
 fn sys_getrandom(ptr: u64, len: u64) -> i64 {
     if len > 4096 {
         return EINVAL;
@@ -806,6 +848,7 @@ pub extern "C" fn dispatch(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64 {
         SYS_PORT_OUT => sys_port_out(a0, a1, a2, a3),
         SYS_CLOCK_REALTIME => rtc::now_secs() as i64,
         SYS_GETRANDOM => sys_getrandom(a0, a1),
+        SYS_TASK_LIST => sys_task_list(a0, a1),
         _ => {
             let name = sched::with_current(|t| t.name);
             klog!("sys", "task '{}' invoked unknown syscall {}", name, nr);

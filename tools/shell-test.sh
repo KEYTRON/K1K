@@ -115,6 +115,25 @@ run_cmd "nosuchthing"
 expect_new 'nosuchthing: not a built-in command' "an unknown command was not reported"
 echo "ok: uptime, and an unknown command is reported"
 
+run_cmd "ps"
+expect_new 'PID' "ps did not print its header"
+expect_new 'sh' "ps did not list the shell"
+expect_new 'fs' "ps did not list the file service"
+echo "ok: ps lists the tasks"
+
+run_cmd "free"
+expect_new 'heap:' "free did not print the heap stats"
+expect_new 'tasks:' "free did not print the task count"
+echo "ok: free"
+
+run_cmd "head /README.TXT"
+expect_new 'K1K disk image v1' "head /README.TXT did not print the file"
+echo "ok: head reads a file"
+
+run_cmd "wc /README.TXT"
+expect_new '/README.TXT' "wc /README.TXT did not name the file"
+echo "ok: wc counts a file"
+
 if [ -n "$K1FS_DISK" ]; then
     run_cmd "date"
     expect_new 'UTC' "date did not print a UTC timestamp"
@@ -124,6 +143,10 @@ if [ -n "$K1FS_DISK" ]; then
     expect_new 'K1K' "uname did not print K1K"
     expect_new 'x86_64 K1OS' "uname did not print the platform"
     echo "ok: uname"
+
+    run_cmd "warp status"
+    expect_new 'warp:' "warp status printed nothing"
+    echo "ok: warp status"
 
     run_cmd "ls /"
     expect_new 'k1fs/' "ls / did not show the virtual k1fs directory"

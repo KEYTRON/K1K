@@ -32,22 +32,35 @@ pub fn query(name: &str) -> Option<Vec<u8>> {
     Some(q[..o].to_vec())
 }
 
+/// How long one attempt waits for an answer, and how many attempts are made.
+/// Short on purpose: a boot with no resolver at all must not stall on it.
+const ATTEMPT_NS: u64 = 400_000_000;
+const ATTEMPTS: usize = 2;
+
 /// Resolve during boot, before the multi-socket service loop exists.
 pub fn resolve(s: &mut Stack, server: Ip, name: &str) -> Option<Ip> {
+    resolve_port(s, server, 53, name)
+}
+
+/// The same resolver against an explicit server port, which is how the
+/// host-side fixture resolver (UDP 18793 on the gateway) is reached.
+pub fn resolve_port(s: &mut Stack, server: Ip, port: u16, name: &str) -> Option<Ip> {
     let q = query(name)?;
-    for _ in 0..3 {
-        s.send_udp(server, PORT, 53, &q);
+    for _ in 0..ATTEMPTS {
+        s.send_udp(server, PORT, port, &q);
         let start = uptime_ns();
-        while uptime_ns() - start < 1_500_000_000 {
+        while uptime_ns() - start < ATTEMPT_NS {
             if let Event::Udp {
-                sport: 53,
+                sport,
                 dport: PORT,
                 off,
                 len,
                 ..
             } = s.poll()
             {
-                if let Some(ip) = answer(&s.frame[off..off + len]) {
+                if sport == port
+                    && let Some(ip) = answer(&s.frame[off..off + len])
+                {
                     return Some(ip);
                 }
             }

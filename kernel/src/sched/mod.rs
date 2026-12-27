@@ -1068,6 +1068,63 @@ pub fn task_count() -> usize {
     table(|s| s.tasks.len())
 }
 
+/// One task, as `SYS_TASK_LIST` reports it.
+pub struct TaskSnapshot {
+    pub id: u32,
+    /// 0 = Ready, 1 = Running, 2 = Blocked, 3 = Sleeping, 4 = Dead.
+    pub state: u8,
+    /// The CPU the task is on, or 0xFFFF when it is on none.
+    pub cpu: u32,
+    pub is_user: bool,
+    pub name: &'static str,
+}
+
+/// How many tasks one snapshot may name.
+pub const SNAPSHOT_MAX: usize = 128;
+
+fn state_code(state: State) -> u8 {
+    match state {
+        State::Ready => 0,
+        State::Running => 1,
+        State::Blocked => 2,
+        State::Sleeping => 3,
+        _ => 4,
+    }
+}
+
+/// A read-only view of every live task, for `SYS_TASK_LIST`.
+///
+/// The rows are copied into a fixed array under the table lock and only then
+/// turned into a `Vec`: nothing that allocates may run while the table is
+/// held, because growing the heap waits for the other CPUs.
+pub fn task_snapshots() -> alloc::vec::Vec<TaskSnapshot> {
+    let mut rows: [(TaskId, &'static str, State, Option<u32>, bool); SNAPSHOT_MAX] =
+        [(0, "", State::Dead, None, false); SNAPSHOT_MAX];
+    let mut n = 0;
+    table(|s| {
+        for (id, t) in s.tasks.iter() {
+            if n == SNAPSHOT_MAX {
+                break;
+            }
+            if t.state() == State::Dead {
+                continue;
+            }
+            rows[n] = (*id, t.name, t.state(), t.cpu(), t.is_user());
+            n += 1;
+        }
+    });
+    rows.into_iter()
+        .take(n)
+        .map(|(id, name, state, cpu, is_user)| TaskSnapshot {
+            id,
+            state: state_code(state),
+            cpu: cpu.unwrap_or(0xFFFF),
+            is_user,
+            name,
+        })
+        .collect()
+}
+
 pub fn dump() {
     // A lock held across a print is a lock held across an allocation, and an
     // allocation that has to grow the heap waits for the other CPUs to answer a
