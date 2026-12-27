@@ -82,7 +82,8 @@
 - [x] Серверный терминал и shell `sh` v2 поверх K1K: `kbd` шлёт клавиши в `sh`, тот отвечает через `Console` (`console_write`); опциональные капабилити в манифесте (`?k1fs`), виртуальное пространство путей `/` (FAT16) + `/k1fs` (K1FS), UTF-8 `ls` (`LIST2`), `cd pwd cat write touch mkdir rm rmdir mv cp stat date uname clear uptime mem ver help`; проверяется вводом через QEMU (`make test-shell`). Запуск программ из него ждёт модель процессов и полноценную libc
 - [x] Часы реального времени (CMOS RTC → `SYS_CLOCK_REALTIME`, `libc time()`, `date` в shell) и аппаратная энтропия (`RDRAND` с CPUID-проверкой и SplitMix64 fallback → `SYS_GETRANDOM`, `k1kc_entropy`), проверяется в `make test` (`chello: rtc/rng: ok`)
 - [x] Первая библиотека C для K1K (`libc/`): string/stdlib/stdio/ctype/errno/assert/time поверх небольшого слоя сисколлов на Rust (`user/libc-sys`); обычные программы на C собираются под `k1k-x86_64` и работают в ring 3 как сервисы (`user/c/chello`, доставляется WARP-пакетом; `make libc`, `make test-libc`)
-- [ ] Полноценная libc (кандидат — musl): файловые дескрипторы POSIX, `getenv`, `time`, `malloc` на настоящих страницах, сокеты, когда появится сетевой стек
+- [x] POSIX-слой в `libc/` (`open`/`read`/`write`/`lseek`/`close`/`stat`/`fstat` поверх `/` FAT16 и `/k1fs` K1FS, `getenv`/`setenv`/`unsetenv`, `clock_gettime`/`gettimeofday`, `rmdir`), проверяется в `chello: posix/env/clock: ok` и хост-тестах (`make test-libc`)
+- [ ] Полноценная libc (кандидат — musl): POSIX-сокеты (`socket()`), модель процессов (`fork`/`exec`) и `malloc` на прямых страницах для немодифицированных POSIX-программ
 - [x] Сетевой драйвер: `net`, сервис virtio-net в ring 3 (современный virtio через PCI capabilities, новый сисколл `dev_config`); находит шлюз по ARP и пингует его в `make test`
 - [x] DHCP-клиент в `net`: получает адрес, роутер и DNS (проверяется в `make test`)
 - [x] У `net` теперь свой небольшой стек (Ethernet, ARP, IPv4, ICMP echo, UDP с контрольными суммами) и DNS-резолвер; сервис остаётся жить и отвечает на ARP и ping. DNS только пишется в лог, `make test` его не требует (в CI может не быть внешнего резолвера)
@@ -121,7 +122,7 @@
   механизмов обхода разблокировки; включать лишь после независимого
   crypto-review
 - [x] Серверная сеть `net` v2: неблокирующий реактор, пул TCP-сокетов (`MAX_SOCKS=8`), пассивное открытие TCP (`LISTEN`/`ACCEPT`/`SOCK_SEND`/`SOCK_RECV`/`SOCK_CLOSE` в `netproto`) параллельно с исходящими клиентами (`netget`, `warpcheck`); ring-3 HTTP-сервер `k1srv` на `:8080` (`/status`, `/k1fs`), проверяемый с хоста через QEMU `hostfwd` (`k1srv-probe.sh`) в `make test`
-- [ ] Сетевой стек целиком: UDP-сокеты по IPC, таблица маршрутов, фрагментация IPv4 и прерывания MSI-X в `net`
+- [x] Сетевой стек `net` v3: прерывания MSI-X в `virtio-net` (`dev_irq` + `Notify` с фолбэком), таблица маршрутов IPv4 (LPM), сборка IPv4-фрагментов (reassembly) и UDP-сокеты по IPC (`UDP_BIND`/`UDP_SENDTO`/`UDP_RECVFROM`/`UDP_CLOSE`, пул до 8 сокетов) с UDP-ответчиком `k1srv:8081`, проверяемым с хоста через QEMU `hostfwd` в `make test`
 - [x] TLS на K1K: BearSSL (в `third_party/bearssl`, MIT) собирается без ОС поверх нашей libc; `netget` в `make test` скачивает файл по HTTP и по HTTPS (TLS 1.2, ECDHE-ECDSA-AES256-GCM) с хоста, закрепляя открытый ключ сервера
 - [x] Та часть libcurl, которой пользуется WARP, нативно (`libc/curl`, заголовок `curl/curl.h`): easy-интерфейс с URL, колбэками записи и прогресса, заголовками, POST, HEAD, редиректами, таймаутами, HTTP и HTTPS поверх `net` и BearSSL, плюс `RESOLVE` (DNS по IPC) в `netproto`; `make test` проверяет GET, HTTPS, HEAD, 404 с `FAILONERROR`, редирект и колбэк прогресса. Это не сам libcurl: ему нужна почти вся POSIX
 - [ ] Что WARP требует от POSIX на K1K: файлы и каталоги (файловая система с записью), `stat`/`rename`/`unlink`, `fork`/`exec` или вызов запуска, время, `getenv`
@@ -142,9 +143,9 @@
 ## Мелкие известные недоработки
 Шероховатости, замеченные по ходу; ничто не мешает текущей работе, но все стоит закрыть.
 - [ ] `uptime_ns()` слишком грубый, чтобы измерить время сетевого обмена (ping показал «0 us»); нужны часы точнее для сервисов
-- [ ] `net` не принимает прерываний: очереди virtio опрашиваются раз в миллисекунду; привязать вектор MSI-X устройства к эндпоинту сервиса
-- [ ] У `net` нет таблицы маршрутов (всё идёт через шлюз), нет фрагментации IPv4 и поддержки legacy (transitional) virtio-net
-- [x] `net` обслуживает до 8 одновременных TCP-сокетов, включая слушающие (`LISTEN`/`ACCEPT`), параллельно с исходящими клиентами; остались UDP-сокеты по IPC
+- [x] `net` работает по прерываниям MSI-X (`dev_irq` + `Notify`, поллинг оставлен лишь как фолбэк)
+- [x] В `net` добавлены таблица маршрутов IPv4 (LPM) и сборка IPv4-фрагментов (legacy transitional virtio-net намеренно не поддерживается)
+- [x] `net` обслуживает до 8 одновременных TCP-сокетов (`LISTEN`/`ACCEPT`) и до 8 UDP-сокетов (`UDP_BIND`/`SENDTO`/`RECVFROM`/`CLOSE`) по IPC параллельно с исходящими клиентами
 - [ ] DNS в `make test` только пишется в лог (в CI может не быть внешнего резолвера); локальный резолвер на стороне хоста позволил бы требовать его в тесте
 - [ ] `make test-kvm` не гоняется в CI после изменений шелла, libc и сети
 - [ ] WARP 0.4.12 опубликован только для x86_64: сборки aarch64 (OrbStack на маке), Termux (android_aarch64) и macOS остались 0.4.9
@@ -156,9 +157,5 @@
   WARP; зеркало GitLab проверено и работает
 - [ ] Незакоммиченные правки `ci/runner/*` в K1OS относятся к раннеру другого проекта и ждут решения владельца
 - [x] `k1kc_entropy` переведена на ядерный сисколл `SYS_GETRANDOM` (аппаратный `RDRAND` при поддержке CPU с явным SplitMix64 fallback; `virtio-rng` остаётся опциональным улучшением)
-- [ ] TLS пока не проверяет цепочку сертификатов: часы реального времени (CMOS RTC) уже есть, но нет хранилища доверенных корней, поэтому `netget` закрепляет ключ сервера; нужен пакет WARP с корневыми сертификатами
-- [x] `net` держит таблицу клиентов (свои буфер и reply-эндпоинт на задачу) и
-  очередь ожидающих `CONNECT`, так что несколько C-программ (`netget`,
-  `warpcheck`) работают параллельно без перетирания друг друга (внутри пока
-  один активный TCP-слот)
-- [ ] Подмножество curl шлёт запросы HTTP/1.0, не разбирает chunked-тела и не проверяет сертификаты TLS (целостность держат подписанные индексы и хэши WARP); `CURLOPT_CAINFO` игнорируется
+- [x] Проверка цепочки X.509-сертификатов в `libc/curl` (`CURLOPT_CAINFO` из PEM-файла и `CURLOPT_CAINFO_BLOB`) через BearSSL `br_x509_minimal` и часы CMOS RTC (`netget: tls/x509-ca: ok`, `netget: tls/untrusted-ca: refused`); остаётся упаковать публичный бандл корневых CA пакетом WARP
+- [x] Подмножество `libc/curl` говорит по HTTP/1.1 (`Host`, `Connection: close`), декодирует `Transfer-Encoding: chunked` (`netget: http11/chunked: ok`, хост-тесты) и поддерживает `CURLOPT_CAINFO` / `CURLOPT_CAINFO_BLOB`

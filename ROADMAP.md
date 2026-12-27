@@ -86,13 +86,14 @@ Stages go in order: `[x]` is done, `[ ]` is planned. The current stage is the fi
 - [x] Server terminal and shell `sh` v2 on K1K: `kbd` sends keys to `sh`, which answers through `Console` (`console_write`); optional manifest capabilities (`?k1fs`), dual-volume VFS `/` (FAT16) + `/k1fs` (K1FS), UTF-8 `ls` (`LIST2`), `cd pwd cat write touch mkdir rm rmdir mv cp stat date uname clear uptime mem ver help`; tested by typing through QEMU (`make test-shell`). Starting arbitrary programs from it waits for a process model and fuller libc
 - [x] Wall-clock time (CMOS RTC → `SYS_CLOCK_REALTIME`, `libc time()`, `date` in `sh`) and hardware entropy (`RDRAND` with CPUID check and SplitMix64 fallback → `SYS_GETRANDOM`, `k1kc_entropy`), verified in `make test` (`chello: rtc/rng: ok`)
 - [x] A first C library for K1K (`libc/`): string/stdlib/stdio/ctype/errno/assert/time over a small Rust syscall layer (`user/libc-sys`), so ordinary C programs build for `k1k-x86_64` and run in ring 3 as services (`user/c/chello`, shipped as a WARP package; `make libc`, `make test-libc`)
-- [ ] A fuller libc (musl is the candidate): POSIX file descriptors, `getenv`, `time`, `malloc` on real pages, sockets once there is a network stack
+- [x] POSIX layer in `libc/` (`open`/`read`/`write`/`lseek`/`close`/`stat`/`fstat` routed across `/` FAT16 and `/k1fs` K1FS, `getenv`/`setenv`/`unsetenv`, `clock_gettime`/`gettimeofday`, `rmdir`), verified by `chello: posix/env/clock: ok` and host unit tests (`make test-libc`)
+- [ ] A fuller libc (musl is the candidate): POSIX `socket()` API, `fork`/`exec` process model and `malloc` on direct page mappings for unmodified POSIX binaries
 - [x] A network driver: `net`, a virtio-net service in ring 3 (modern virtio over PCI capabilities, new syscall `dev_config`); resolves the gateway with ARP and pings it in `make test`
 - [x] DHCP client in `net`: leases the address, router and DNS server (checked in `make test`)
 - [x] `net` is a small stack of its own (Ethernet, ARP, IPv4, ICMP echo, UDP with checksums) and a DNS stub resolver; it stays up and answers ARP and ping. DNS is logged but not required by `make test` (CI may have no upstream resolver)
 - [x] TCP client in `net` (one connection, in-order receive, retransmitting send) and a socket-like IPC protocol (`netproto`); the `nettest` service fetches a file over HTTP from the host in `make test`; non-blocking `recv` (syscall 5, `nonblock`)
 - [x] Server networking `net` v2: non-blocking event reactor, multi-socket TCP pool (`MAX_SOCKS=8`), passive TCP open (`LISTEN`/`ACCEPT`/`SOCK_SEND`/`SOCK_RECV`/`SOCK_CLOSE` in `netproto`) concurrent with outbound clients (`netget`, `warpcheck`); ring-3 HTTP server `k1srv` on `:8080` (`/status`, `/k1fs`) verified from the host via QEMU `hostfwd` (`k1srv-probe.sh`) in `make test`
-- [ ] A network stack proper: UDP sockets over IPC, routing table, IPv4 fragmentation and MSI-X interrupts in `net`
+- [x] Network stack `net` v3: virtio-net MSI-X interrupts (`dev_irq` + `Notify` with polling fallback), longest-prefix-match IPv4 routing table, bounded IPv4 fragment reassembly, and UDP sockets over IPC (`UDP_BIND`/`UDP_SENDTO`/`UDP_RECVFROM`/`UDP_CLOSE`, `UdpPool` up to 8 sockets) with UDP responder on `k1srv:8081` verified from the host via QEMU `hostfwd` in `make test`
 - [x] TLS on K1K: BearSSL (vendored in `third_party/bearssl`, MIT) built freestanding against the C library; `netget` fetches a file over HTTP and over HTTPS (TLS 1.2, ECDHE-ECDSA-AES256-GCM) from the host in `make test`, pinning the server's public key
 - [x] The part of libcurl that WARP uses, natively (`libc/curl`, header `curl/curl.h`): easy interface with URL, write/progress callbacks, headers, POST, HEAD, redirects, timeouts, HTTP and HTTPS over `net` and BearSSL, and `RESOLVE` (DNS by IPC) in `netproto`; `make test` runs GET, HTTPS, HEAD, a 404 with `FAILONERROR`, a redirect and a progress callback. It is not libcurl itself: that would need most of POSIX
 - [x] Writable compatibility volume, first safe slice: FAT16 creates a new root-level 8.3 file over `fs → blk → NVMe` IPC; the FAT chain and payload are written before the directory entry publishes, and `make test` remounts the image after QEMU to check the write. Not a general POSIX API and not a WARP store
@@ -140,17 +141,14 @@ K1K runs only on x86_64 today: all platform code (GDT/IDT, APIC, ACPI) is writte
 ## Small known issues
 Rough edges noticed along the way; none blocks the current work, all are worth closing.
 - [ ] `uptime_ns()` is too coarse to time a network round trip (a ping measured "0 us"); a finer clock for services
-- [ ] `net` takes no interrupts: virtio queues are polled every millisecond; bind the device's MSI-X vector to the service endpoint
-- [ ] `net` has no routing table (everything goes through the gateway), no IPv4 fragmentation and no legacy (transitional) virtio-net support
-- [x] `net` serves up to 8 concurrent TCP sockets including listening sockets (`LISTEN`/`ACCEPT`) alongside outbound clients; UDP sockets over IPC remain
+- [x] `net` drives virtio-net with MSI-X interrupts (`dev_irq` + `Notify`, polling kept only as fallback)
+- [x] `net` has a longest-prefix-match IPv4 routing table and bounded IPv4 fragment reassembly (legacy transitional virtio-net stays unsupported by design)
+- [x] `net` serves up to 8 concurrent TCP sockets (`LISTEN`/`ACCEPT`) and up to 8 concurrent UDP sockets (`UDP_BIND`/`SENDTO`/`RECVFROM`/`CLOSE`) over IPC alongside outbound clients
 - [ ] DNS is only logged by `make test` (CI may have no upstream resolver); a local resolver on the host side would let the test require it
 - [ ] `make test-kvm` is not run in CI after the shell, libc and network changes
 - [ ] WARP 0.4.12 is published for x86_64 only: aarch64 (OrbStack on the Mac), Termux (android_aarch64) and macOS builds are still 0.4.9
 - [ ] The GitVerse raw index link of the `k1os` WARP repository has not been checked with the client
 - [ ] Uncommitted `ci/runner/*` changes in K1OS belong to another project's runner and wait for the owner's decision
 - [x] `k1kc_entropy` uses kernel `SYS_GETRANDOM` (hardware `RDRAND` when advertised by CPUID with explicit SplitMix64 fallback; `virtio-rng` remains an optional future addition)
-- [ ] TLS cannot validate a certificate chain yet: CMOS RTC wall clock is in place, but there is no trust store yet, so `netget` pins the server key; needs a CA bundle as a WARP package
-- [x] `net` keeps per-client buffers and reply endpoints plus a pending `CONNECT`
-  queue so concurrent C programs (`netget`, `warpcheck`) serialize cleanly
-  without clobbering each other (one active TCP slot underneath for now)
-- [ ] The curl subset sends HTTP/1.0 requests, does not decode chunked bodies and does not validate TLS certificates (WARP's signed indexes and hashes carry the integrity); `CURLOPT_CAINFO` is ignored
+- [x] TLS X.509 certificate chain validation in `libc/curl` (`CURLOPT_CAINFO` PEM files + `CURLOPT_CAINFO_BLOB`) using BearSSL `br_x509_minimal` and CMOS RTC wall-clock time (`netget: tls/x509-ca: ok`, `netget: tls/untrusted-ca: refused`); shipping a full public root CA bundle as a WARP package remains
+- [x] The curl subset speaks HTTP/1.1 (`Host`, `Connection: close`), decodes `Transfer-Encoding: chunked` (`netget: http11/chunked: ok`, host unit tests) and honors `CURLOPT_CAINFO` / `CURLOPT_CAINFO_BLOB`

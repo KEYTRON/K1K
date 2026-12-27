@@ -160,6 +160,8 @@ test-libc:
 	@mkdir -p $(BUILD)/libc
 	cc -O1 -Wall -Wno-format -o $(BUILD)/libc/format-test libc/tests/format-test.c libc/src/format.c
 	$(BUILD)/libc/format-test
+	cc -O1 -Wall -idirafter libc/include -o $(BUILD)/libc/posix-curl-test libc/tests/posix-curl-test.c libc/src/env.c libc/src/chunked.c
+	$(BUILD)/libc/posix-curl-test
 
 # FAT disk image: /SVC holds the service images and the manifest that says
 # which of them to start, with what capabilities. WARP stages /SVC: each service is
@@ -275,6 +277,9 @@ test: test-iso $(DISK) $(K1FS_DISK) test-fat test-k1fs
 		&& grep -q 'netget: http ok' $(BUILD)/serial.log \
 		&& grep -q 'netget: https ok' $(BUILD)/serial.log \
 		&& grep -q 'netget: curl: ok' $(BUILD)/serial.log \
+		&& grep -q 'netget: http11/chunked: ok' $(BUILD)/serial.log \
+		&& grep -q 'netget: tls/x509-ca: ok' $(BUILD)/serial.log \
+		&& grep -q 'netget: tls/untrusted-ca: refused' $(BUILD)/serial.log \
 		&& grep -q 'k1srv\] k1srv: listening on tcp :8080' $(BUILD)/serial.log \
 		&& grep -q 'k1srv\] k1srv: listening on udp :8081' $(BUILD)/serial.log \
 		&& test -f $(BUILD)/k1srv-probe.ok \
@@ -288,6 +293,7 @@ test: test-iso $(DISK) $(K1FS_DISK) test-fat test-k1fs
 		&& grep -q 'chello: writes: ok' $(BUILD)/serial.log \
 		&& grep -q 'rtc\] ' $(BUILD)/serial.log \
 		&& grep -q 'chello: rtc/rng: ok' $(BUILD)/serial.log \
+		&& grep -q 'chello: posix/env/clock: ok' $(BUILD)/serial.log \
 		&& grep -q 'chello: done' $(BUILD)/serial.log \
 		&& grep -q "started 'hello' from /SVC/HELLO.ELF" $(BUILD)/serial.log \
 		&& grep -q "started 'flaky' from /SVC/FLAKY.EOF" $(BUILD)/serial.log \

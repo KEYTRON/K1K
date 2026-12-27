@@ -446,10 +446,12 @@ static CURLcode load_ca(struct easy *e, struct ca_ctx *ca) {
 }
 
 /* A TLS failure is a verification failure when BearSSL blames the X.509
-   engine (its errors live in the 256..511 range). */
+   engine (BR_ERR_X509_OK..BR_ERR_X509_NOT_TRUSTED, 32..62). */
 static CURLcode tls_error(struct conn *c) {
     int err = br_ssl_engine_last_error(&c->sc.eng);
-    return (err >= 256 && err < 512) ? CURLE_PEER_FAILED_VERIFICATION : CURLE_SSL_CONNECT_ERROR;
+    return (err >= BR_ERR_X509_OK && err <= BR_ERR_X509_NOT_TRUSTED)
+        ? CURLE_PEER_FAILED_VERIFICATION
+        : CURLE_SSL_CONNECT_ERROR;
 }
 
 struct body_sink {
@@ -543,7 +545,7 @@ static CURLcode transfer(struct easy *e, const struct url *u, char *location, si
     size_t post_len = e->post ? strlen(e->post) : 0;
     if (e->post) n += (size_t)snprintf(req + n, sizeof req - n, "Content-Length: %u\r\n", (unsigned)post_len);
     n += (size_t)snprintf(req + n, sizeof req - n, "\r\n");
-    if (n >= sizeof req) { k1kc_net_close(); return CURLE_SEND_ERROR; }
+    if (n >= sizeof req) { k1kc_net_close(); ca_free(&ca); return CURLE_SEND_ERROR; }
     if (conn_send(&c, req, n) < 0 || (post_len && conn_send(&c, e->post, post_len) < 0)) {
         k1kc_net_close();
         ca_free(&ca);
@@ -555,7 +557,7 @@ static CURLcode transfer(struct easy *e, const struct url *u, char *location, si
     size_t have = 0, body_at = 0;
     int chunked = 0;
     for (;;) {
-        if (have >= sizeof head - 1) { k1kc_net_close(); return CURLE_RECV_ERROR; }
+        if (have >= sizeof head - 1) { k1kc_net_close(); ca_free(&ca); return CURLE_RECV_ERROR; }
         long r = conn_recv(&c, head + have, sizeof head - 1 - have);
         if (r == -2) { k1kc_net_close(); ca_free(&ca); return CURLE_OPERATION_TIMEDOUT; }
         if (r <= 0) { k1kc_net_close(); ca_free(&ca); return c.tls ? tls_error(&c) : CURLE_RECV_ERROR; }
