@@ -144,7 +144,7 @@ Rough edges noticed along the way; none blocks the current work, all are worth c
 - [x] `net` serves up to 8 concurrent TCP sockets (`LISTEN`/`ACCEPT`) and up to 8 concurrent UDP sockets (`UDP_BIND`/`SENDTO`/`RECVFROM`/`CLOSE`) over IPC alongside outbound clients
 - [x] Local host-side UDP DNS responder (`tools/fixture-server.py` on `:18793`, serving `k1k.test` / `fixture.k1k.test` → `10.0.2.2`) wired into `net` boot and `netproto::RESOLVE`; `net] dns: k1k.test is 10.0.2.2` is now required by `make test` without needing upstream DNS
 - [ ] `make test-kvm` is not run in CI after the shell, libc and network changes
-- [ ] WARP 0.4.12 is published for x86_64 only: aarch64 (OrbStack on the Mac), Termux (android_aarch64) and macOS builds are still 0.4.9
+- [x] WARP 0.4.14 is published for all 5 platforms (`linux-x86_64`, `linux-x86_64-static`, `linux-aarch64` via OrbStack, `macos-aarch64`, and Termux `android-aarch64`) in both GitHub Releases (`v0.4.14`) and the signed `k1os` WARP repository (`KEYTRON/K1OS@packages`, synced to GitHub/GitLab/Forgejo)
 - [ ] The GitVerse raw index link of the `k1os` WARP repository has not been checked with the client
 - [ ] Uncommitted `ci/runner/*` changes in K1OS belong to another project's runner and wait for the owner's decision
 - [x] `k1kc_entropy` uses kernel `SYS_GETRANDOM` (hardware `RDRAND` when advertised by CPUID with explicit SplitMix64 fallback; `virtio-rng` remains an optional future addition)

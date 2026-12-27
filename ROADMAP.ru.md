@@ -146,7 +146,7 @@
 - [x] `net` обслуживает до 8 одновременных TCP-сокетов (`LISTEN`/`ACCEPT`) и до 8 UDP-сокетов (`UDP_BIND`/`SENDTO`/`RECVFROM`/`CLOSE`) по IPC параллельно с исходящими клиентами
 - [x] Локальный UDP DNS-резолвер на хосте (`tools/fixture-server.py` на `:18793`, отвечает `k1k.test` / `fixture.k1k.test` → `10.0.2.2`), интегрирован в загрузку `net` и `netproto::RESOLVE`; `net] dns: k1k.test is 10.0.2.2` теперь обязательно проверяется в `make test` без внешнего интернета
 - [ ] `make test-kvm` не гоняется в CI после изменений шелла, libc и сети
-- [ ] WARP 0.4.12 опубликован только для x86_64: сборки aarch64 (OrbStack на маке), Termux (android_aarch64) и macOS остались 0.4.9
+- [x] WARP 0.4.14 опубликован для всех 5 платформ (`linux-x86_64`, `linux-x86_64-static`, `linux-aarch64` через OrbStack, `macos-aarch64` и Termux `android-aarch64`) в GitHub Releases (`v0.4.14`) и в подписанном WARP-репозитории `k1os` (`KEYTRON/K1OS@packages`, синхронизировано с GitHub/GitLab/Forgejo)
 - [x] Ссылка на raw-индекс GitVerse у WARP-репозитория `k1os` проверена
   (2026-11-10): анонимного raw у GitVerse нет (веб-путь отдаёт 404, Public
   API требует токен даже для публичных репо), поэтому зеркало индекса пока
