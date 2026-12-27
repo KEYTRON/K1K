@@ -259,6 +259,7 @@ test: test-iso $(DISK) $(K1FS_DISK) test-fat test-k1fs
 		&& grep -q 'k1fs\] mounted K1FS' $(BUILD)/serial.log \
 		&& grep -q 'k1fscheck: utf8/list2: ok' $(BUILD)/serial.log \
 		&& grep -q 'k1fscheck: cross-dir activate/rmdir: ok' $(BUILD)/serial.log \
+		&& grep -q 'k1fscheck: warp store activate/rollback: ok' $(BUILD)/serial.log \
 		&& grep -q 'notify\] notification semantics ok' $(BUILD)/serial.log \
 		&& grep -q 'revoke\] capability revocation ok' $(BUILD)/serial.log \
 		&& grep -q 'superv\] task [0-9]* lost [0-9]* capability slot' $(BUILD)/serial.log \

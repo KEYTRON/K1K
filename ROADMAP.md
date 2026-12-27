@@ -104,11 +104,12 @@ Stages go in order: `[x]` is done, `[ ]` is planned. The current stage is the fi
   `k1fs` service over a second NVMe (`blk1`) with `blkproto::INFO`, UTF-8
   `fsproto::LIST2` and `RMDIR`; verified end-to-end by `k1fscheck` and
   post-QEMU `mkfs-k1fs verify` in `make test` (design: [docs/K1FS.ru.md](docs/K1FS.ru.md))
-- [ ] K1FS slice 8: move the WARP store and atomic package activation onto K1FS
+- [x] K1FS slice 8: WARP store layout (`/warp/{store,staging,active,prev}`) and atomic cross-directory package activation/rollback on native K1FS (52+16 `FaultDisk` power-cut checks, ring-3 `k1fscheck` + `mkfs-k1fs verify` persistence) plus dual-volume `/` + `/k1fs` VFS and `rmdir` in `user/libc-sys`/`libc`
 - [ ] WARP's own POSIX needs on K1K: files and directories (a writable file system), `stat`/`rename`/`unlink`, `fork`/`exec` or a spawn call, time, `getenv`
 - [ ] WARP running on K1K itself: `warp install` on the target, not staged from a host (today `/SVC` is staged by `warp --root … --platform k1k-x86_64`)
 - [ ] Optional third-party antivirus: ClamAV (clearly marked as not ours) as a WARP package, and later a `scan` service that `fs`/WARP ask before a binary runs, Defender-style; needs the full libc and sockets
-- [ ] A `warp-init` service: at start K1OS compares what is in `/SVC` with the hashes in the latest signed index (`repos.json`), then fetches the delta or the full package over the network. Rules: boot from the disk as it is and never wait for the network; fetch in the background and switch activations at the next boot; a service that carries the system (`fs`, `blk`, `net`, `warp-init`) is updated side by side with a trial boot and a return to the last known good version (`warp rollback`); trust only the signed index, whose key is baked into the image. First step: report mismatches against a local index, no network
+- [x] `warp-init` step 1 (offline): `tools/warp-disk.sh` generates and Ed25519-signs `/SVC/SVC.IDX` (`SVC.SIG`, `PUBKEY.HEX`); ring-3 service `user/c/warpinit` verifies the signature, refuses a tampered index and re-hashes every `/SVC/*.ELF` (BearSSL SHA-256) at boot without blocking startup, verified in `make test`
+- [ ] `warp-init` step 2 (online): compare `/SVC` against the latest remote signed index (`repos.json`), fetch deltas or full packages in the background, switch activations at next boot and roll back core services (`fs`, `blk`, `net`, `warp-init`) if a trial boot fails
 - [ ] NVIDIA GPU driver as a ring-3 service on top of the GSP firmware (after the nova driver in Linux), delivered by WARP
 
 ## Scale
@@ -148,7 +149,7 @@ Rough edges noticed along the way; none blocks the current work, all are worth c
 - [ ] The GitVerse raw index link of the `k1os` WARP repository has not been checked with the client
 - [ ] Uncommitted `ci/runner/*` changes in K1OS belong to another project's runner and wait for the owner's decision
 - [x] `k1kc_entropy` uses kernel `SYS_GETRANDOM` (hardware `RDRAND` when advertised by CPUID with explicit SplitMix64 fallback; `virtio-rng` remains an optional future addition)
-- [ ] TLS cannot validate a certificate chain yet: K1K has no wall clock and no trust store, so `netget` pins the server key; a clock (RTC or NTP over `net`) and the CA bundle as a WARP package
+- [ ] TLS cannot validate a certificate chain yet: CMOS RTC wall clock is in place, but there is no trust store yet, so `netget` pins the server key; needs a CA bundle as a WARP package
 - [x] `net` keeps per-client buffers and reply endpoints plus a pending `CONNECT`
   queue so concurrent C programs (`netget`, `warpcheck`) serialize cleanly
   without clobbering each other (one active TCP slot underneath for now)
