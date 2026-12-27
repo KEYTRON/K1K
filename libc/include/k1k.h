@@ -13,6 +13,7 @@ _Noreturn void k1kc_exit(int code);
 long k1kc_write(int fd, const void *buf, size_t len);
 int k1kc_getkey(void);
 uint64_t k1kc_uptime_ms(void);
+int64_t k1kc_time(void);
 uint32_t k1kc_task_id(void);
 void *k1kc_alloc(size_t size);
 void k1kc_free(void *ptr, size_t size);
@@ -40,7 +41,7 @@ long k1kc_net_recv(void *out, size_t max);
 void k1kc_net_close(void);
 /* name -> IPv4 address (big-endian in *ip_be); 0 or -1. */
 int k1kc_net_resolve(const char *name, size_t len, uint32_t *ip_be);
-/* NOT secure randomness: timing only, until K1K has an entropy source. */
+/* Kernel entropy (RDRAND when available); the timing fallback is not secure. */
 void k1kc_entropy(void *out, size_t len);
 
 #ifdef __cplusplus

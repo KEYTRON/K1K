@@ -128,6 +128,8 @@ extern "C" fn kmain() -> ! {
     sched::init();
     arch::x86_64::syscall::init();
     arch::x86_64::interrupts::init();
+    arch::x86_64::rtc::init();
+    arch::x86_64::rng::init();
     arch::x86_64::interrupts::enable();
     klog!("irq", "interrupts on");
     arch::x86_64::pci::init();

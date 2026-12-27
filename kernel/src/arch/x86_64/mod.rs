@@ -11,6 +11,8 @@ pub mod pci;
 pub mod percpu;
 pub mod pic;
 pub mod pit;
+pub mod rng;
+pub mod rtc;
 pub mod serial;
 pub mod smp;
 pub mod syscall;

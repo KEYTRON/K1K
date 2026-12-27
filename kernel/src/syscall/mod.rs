@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 use x86_64::{PhysAddr, VirtAddr};
 
 use crate::arch::x86_64::interrupts as irq;
+use crate::arch::x86_64::{rng, rtc};
 use crate::ipc::{Endpoint, IpcError, Message};
 use crate::mm::pmm::{FRAME_SIZE, phys_to_virt};
 use crate::notify::{Notify, Wait};
@@ -42,6 +43,8 @@ pub const SYS_TIME: u64 = 26;
 pub const SYS_CAP_REVOKE: u64 = 27;
 pub const SYS_CONSOLE_WRITE: u64 = 28;
 pub const SYS_DEV_CONFIG: u64 = 29;
+pub const SYS_CLOCK_REALTIME: u64 = 30;
+pub const SYS_GETRANDOM: u64 = 31;
 
 pub const EPERM: i64 = -1;
 pub const EAGAIN: i64 = -2;
@@ -733,6 +736,22 @@ fn sys_info(buf: u64) -> i64 {
     }
 }
 
+fn sys_getrandom(ptr: u64, len: u64) -> i64 {
+    if len > 4096 {
+        return EINVAL;
+    }
+    if !user_range_ok(ptr, len) {
+        return EFAULT;
+    }
+    let mut bytes = Vec::with_capacity(len as usize);
+    bytes.resize(len as usize, 0);
+    rng::fill_bytes(&mut bytes);
+    match copy_to_user(ptr, &bytes) {
+        Ok(()) => len as i64,
+        Err(e) => e,
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn dispatch(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64 {
     // A tick or a reschedule request that arrived while this task was in user
@@ -784,6 +803,8 @@ pub extern "C" fn dispatch(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64 {
         SYS_DEV_IRQ => sys_dev_irq(a0),
         SYS_PORT_IN => sys_port_in(a0, a1, a2),
         SYS_PORT_OUT => sys_port_out(a0, a1, a2, a3),
+        SYS_CLOCK_REALTIME => rtc::now_secs() as i64,
+        SYS_GETRANDOM => sys_getrandom(a0, a1),
         _ => {
             let name = sched::with_current(|t| t.name);
             klog!("sys", "task '{}' invoked unknown syscall {}", name, nr);

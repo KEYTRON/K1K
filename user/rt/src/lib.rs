@@ -122,6 +122,8 @@ pub mod sys {
     pub const CAP_REVOKE: u64 = 27;
     pub const CONSOLE_WRITE: u64 = 28;
     pub const DEV_CONFIG: u64 = 29;
+    pub const CLOCK_REALTIME: u64 = 30;
+    pub const GETRANDOM: u64 = 31;
 }
 
 /// Maximum capabilities one `spawn` can hand over.
@@ -299,6 +301,31 @@ pub fn cap_revoke(task: u32, slot: Cap) -> Result<()> {
 /// and useless for a delay.
 pub fn uptime_ns() -> u64 {
     check(syscall(sys::TIME, 0, 0, 0, 0)).unwrap_or(0)
+}
+
+/// UTC Unix timestamp in seconds, or zero if the kernel rejects the call.
+pub fn clock_realtime() -> u64 {
+    check(syscall(sys::CLOCK_REALTIME, 0, 0, 0, 0)).unwrap_or(0)
+}
+
+/// Fill a buffer with kernel random bytes, one syscall per 4096-byte chunk.
+pub fn getrandom(buf: &mut [u8]) -> Result<usize> {
+    let mut total = 0;
+    for chunk in buf.chunks_mut(4096) {
+        let expected = chunk.len();
+        let n = check(syscall(
+            sys::GETRANDOM,
+            chunk.as_mut_ptr() as u64,
+            expected as u64,
+            0,
+            0,
+        ))? as usize;
+        total += n;
+        if n != expected {
+            break;
+        }
+    }
+    Ok(total)
 }
 
 pub fn sleep_ms(ms: u64) {

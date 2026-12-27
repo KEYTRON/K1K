@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <time.h>
 #include <k1k.h>
 
 static int by_value(const void *a, const void *b) {
@@ -85,6 +86,19 @@ int main(void) {
         return 1;
     }
     printf("chello: writes: ok\n");
+
+    time_t now = time(NULL);
+    unsigned char entropy[4096 + 17] = { 0 };
+    int nonzero = 0;
+    k1kc_entropy(entropy, sizeof entropy);
+    for (size_t i = 0; i < sizeof entropy; i++) {
+        if (entropy[i] != 0) nonzero = 1;
+    }
+    if (now < 1767225600 || !nonzero) {
+        printf("chello: rtc/rng: failed (time=%ld)\n", (long)now);
+        return 1;
+    }
+    printf("chello: rtc/rng: ok\n");
     printf("chello: done\n");
     return 0;
 }

@@ -6,7 +6,9 @@ PROFILE   ?= dev
 # and the same reading on every core — but the default CPU model does not
 # advertise them, and the kernel only trusts a clock the CPU vouches for. The
 # fallback (counting timer interrupts) is the one worth not testing by default.
-QEMUFLAGS ?= -m 512M -smp 4 -cpu qemu64,+invtsc,+rdtscp
+# `+rdrand` also exercises the hardware entropy path; omitting it tests the
+# explicit TSC+RTC fallback without changing the kernel.
+QEMUFLAGS ?= -m 512M -smp 4 -cpu qemu64,+invtsc,+rdtscp,+rdrand
 LIMINE     = third_party/limine
 BUILD      = build
 ISO        = $(BUILD)/k1k.iso
@@ -264,6 +266,8 @@ test: test-iso $(DISK) $(K1FS_DISK) test-fat test-k1fs
 		&& grep -q 'fatwrite: root create/read: ok' $(BUILD)/serial.log \
 		&& grep -q 'fatwrite: mkdir/replace/rename/unlink: ok' $(BUILD)/serial.log \
 		&& grep -q 'chello: writes: ok' $(BUILD)/serial.log \
+		&& grep -q 'rtc\] ' $(BUILD)/serial.log \
+		&& grep -q 'chello: rtc/rng: ok' $(BUILD)/serial.log \
 		&& grep -q 'chello: done' $(BUILD)/serial.log \
 		&& grep -q "started 'hello' from /SVC/HELLO.ELF" $(BUILD)/serial.log \
 		&& grep -q "started 'flaky' from /SVC/FLAKY.EOF" $(BUILD)/serial.log \

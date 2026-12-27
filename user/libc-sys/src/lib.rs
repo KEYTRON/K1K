@@ -80,6 +80,12 @@ pub extern "C" fn k1kc_uptime_ms() -> u64 {
     info().uptime_ms
 }
 
+/// UTC Unix timestamp in seconds.
+#[unsafe(no_mangle)]
+pub extern "C" fn k1kc_time() -> i64 {
+    k1k_rt::clock_realtime() as i64
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn k1kc_task_id() -> u32 {
     info().task_id
@@ -354,25 +360,36 @@ pub extern "C" fn k1kc_net_close() {
     }
 }
 
-/// Fill `out` from the time stamp counter and the clock. **Not secure
-/// randomness**: K1K has no entropy source yet (a virtio-rng driver is on the
-/// ROADMAP), so a TLS session seeded from this is only as private as the timing
-/// of the boot is unpredictable.
+/// Last-resort timing mix for a kernel that rejects `GETRANDOM`. This is not
+/// secure randomness; current kernels supply RDRAND or their own mixed fallback.
+fn timing_entropy(out: &mut [u8]) {
+    let mut x = k1k_rt::uptime_ns() ^ ((k1kc_task_id() as u64) << 40);
+    for (i, byte) in out.iter_mut().enumerate() {
+        let tsc = unsafe { core::arch::x86_64::_rdtsc() };
+        x ^= tsc.rotate_left((i % 63) as u32 + 1);
+        x = x.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (x >> 29);
+        *byte = (x >> 24) as u8;
+        if i % 8 == 7 {
+            k1k_rt::yield_now();
+        }
+    }
+}
+
+/// Fill `out` from the kernel entropy source, falling back to the old timing
+/// mix only when the syscall fails.
 ///
 /// # Safety
 /// `out` must be writable for `len` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn k1kc_entropy(out: *mut u8, len: usize) {
-    let mut x = k1k_rt::uptime_ns() ^ ((k1kc_task_id() as u64) << 40);
-    for i in 0..len {
-        let tsc = unsafe { core::arch::x86_64::_rdtsc() };
-        x ^= tsc.rotate_left((i % 63) as u32 + 1);
-        x = x.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (x >> 29);
-        unsafe { *out.add(i) = (x >> 24) as u8 };
-        if i % 8 == 7 {
-            k1k_rt::yield_now();
-        }
+    if len == 0 {
+        return;
     }
+    let bytes = unsafe { core::slice::from_raw_parts_mut(out, len) };
+    if k1k_rt::getrandom(bytes).is_ok() {
+        return;
+    }
+    timing_entropy(bytes);
 }
 
 /// Resolve `name` (`len` bytes, no terminator) to an IPv4 address, stored
