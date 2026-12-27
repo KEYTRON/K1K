@@ -1,18 +1,22 @@
 #!/bin/sh
-# Host-side end-to-end probe for the ring-3 k1srv HTTP server.
-#   tools/k1srv-probe.sh start <build-dir> [port]
+# Host-side end-to-end probe for the ring-3 k1srv HTTP/UDP server.
+#   tools/k1srv-probe.sh start <build-dir> [tcp_port] [udp_port]
 #   tools/k1srv-probe.sh stop  <build-dir>
 # The Python child owns the PID in k1srv-probe.pid, so stop kills the actual
 # poller rather than leaving a shell or a urllib request behind.
+# When udp_port is given, a UDP "PING" -> "K1SRV-UDP-PONG" round-trip is
+# checked in addition to the HTTP /status and /k1fs probes; omitting it keeps
+# the original HTTP-only behaviour (the Makefile passes 18081 explicitly).
 set -eu
 cmd=${1:-}
 dir=${2:-}
 port=${3:-${K1SRV_PORT:-18080}}
+udp_port=${4:-}
 case "$cmd" in
 start)
     mkdir -p "$dir"
     rm -f "$dir/k1srv-probe.ok" "$dir/k1srv-probe.pid"
-    python3 - "$dir" "$port" >"$dir/k1srv-probe.log" 2>&1 <<'PY' &
+    python3 - "$dir" "$port" "$udp_port" >"$dir/k1srv-probe.log" 2>&1 <<'PY' &
 import pathlib
 import socket
 import sys
@@ -21,8 +25,24 @@ import urllib.request
 
 build = pathlib.Path(sys.argv[1])
 port = int(sys.argv[2])
+udp_port = int(sys.argv[3]) if sys.argv[3] else 0
 socket.setdefaulttimeout(0.5)
 deadline = time.monotonic() + 85
+
+
+def check_udp():
+    if not udp_port:
+        return
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(0.5)
+    try:
+        sock.sendto(b"PING", ("127.0.0.1", udp_port))
+        data, _ = sock.recvfrom(1500)
+        if b"K1SRV-UDP-PONG" not in data:
+            raise OSError("unexpected UDP response: %r" % data)
+    finally:
+        sock.close()
+
 
 while time.monotonic() < deadline:
     try:
@@ -38,6 +58,7 @@ while time.monotonic() < deadline:
             listing = response.read()
             if response.status != 200 or b"README.k1fs" not in listing:
                 raise OSError("unexpected /k1fs response")
+        check_udp()
         (build / "k1srv-probe.ok").write_text("ok\n")
         sys.exit(0)
     except Exception:
@@ -54,7 +75,7 @@ stop)
     fi
     ;;
 *)
-    echo "usage: $0 start <build-dir> [port] | stop <build-dir>" >&2
+    echo "usage: $0 start <build-dir> [tcp_port] [udp_port] | stop <build-dir>" >&2
     exit 2
     ;;
 esac

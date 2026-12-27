@@ -9,6 +9,7 @@ pub struct Lease {
     pub ip: [u8; 4],
     pub router: [u8; 4],
     pub dns: [u8; 4],
+    pub mask: [u8; 4],
 }
 
 const XID: [u8; 4] = [0x4B, 0x31, 0x4B, 0x31];
@@ -76,6 +77,7 @@ fn wait(nic: &mut Nic, kind: u8) -> Option<Lease> {
                 ip: [0; 4],
                 router: UNSET,
                 dns: UNSET,
+                mask: [255, 255, 255, 0], // fall back to a /24 when not offered
             };
             l.ip.copy_from_slice(&d[16..20]);
             let mut got = 0;
@@ -91,6 +93,7 @@ fn wait(nic: &mut Nic, kind: u8) -> Option<Lease> {
                 match code {
                     53 => got = v[0],
                     54 if len >= 4 => server.copy_from_slice(&v[..4]),
+                    1 if len >= 4 => l.mask.copy_from_slice(&v[..4]),
                     3 if len >= 4 => l.router.copy_from_slice(&v[..4]),
                     6 if len >= 4 => l.dns.copy_from_slice(&v[..4]),
                     _ => {}

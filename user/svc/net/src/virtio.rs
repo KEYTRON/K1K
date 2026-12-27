@@ -114,7 +114,11 @@ fn rd32(b: &[u8], o: usize) -> u32 {
 }
 
 impl Nic {
-    pub fn init(dev: Cap) -> Result<Nic, Error> {
+    /// `msix` selects interrupt-driven operation: when the kernel bound the
+    /// device's MSI-X vector 0, each queue and the config interrupt are
+    /// pointed at MSI-X entry 0 before DRIVER_OK. When false the device is
+    /// driven by polling alone.
+    pub fn init(dev: Cap, msix: bool) -> Result<Nic, Error> {
         let cfg = dev_config(dev)?;
         // (bar, offset) of each virtio window, plus the notify multiplier.
         let mut win: [Option<(usize, usize)>; 5] = [None; 5];
@@ -189,6 +193,15 @@ impl Nic {
 
         let mk = |index: u16| -> Result<Queue, Error> {
             w16(0x16, index);
+            if msix {
+                // Route this queue's interrupts to MSI-X entry 0 (the vector
+                // the kernel programmed). 0xFFFF = VIRTIO_MSI_NO_VECTOR.
+                w16(0x1A, 0);
+                if r16(0x1A) == 0xFFFF {
+                    log!("queue {} rejected the MSI-X vector", index);
+                    return Err(Error::Inval);
+                }
+            }
             if r16(0x18) < QSIZE as u16 {
                 return Err(Error::Inval);
             }
@@ -217,6 +230,14 @@ impl Nic {
         }
         for i in 0..QSIZE {
             rx.post(i);
+        }
+        if msix {
+            // Configuration-change interrupts also go to MSI-X entry 0.
+            w16(0x10, 0);
+            if r16(0x10) == 0xFFFF {
+                log!("device rejected the config MSI-X vector");
+                return Err(Error::Inval);
+            }
         }
         w8(0x14, ST_ACK | ST_DRIVER | ST_FEATURES_OK | ST_DRIVER_OK);
 

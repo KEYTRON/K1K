@@ -194,10 +194,36 @@ pub mod netproto {
     pub const SOCK_RECV: u64 = 11;
     /// Close `w1` = sock_id, sending FIN when the connection is established.
     pub const SOCK_CLOSE: u64 = 12;
+    /// Bind a UDP socket: `w1` = local port (0 = pick an ephemeral one).
+    /// Reply value = handle, word 2 = the bound port.
+    pub const UDP_BIND: u64 = 13;
+    /// Send a datagram: `w1` = handle, `w2` = destination IPv4 (big-endian
+    /// u32). The third argument rides in the high half of `w0` (word 3 is the
+    /// capability slot), packed as `(destination port << 16) | length` — the
+    /// same slot REGISTER_BUF uses for its page count. The payload is read
+    /// from offset 0 of the client's shared buffer. Reply value = bytes sent.
+    pub const UDP_SENDTO: u64 = 14;
+    /// Receive a datagram: `w1` = handle, `w2` = flags (bit 0 = nonblock).
+    /// The payload is written to offset 0 of the client's shared buffer.
+    /// Reply value = length, word 2 = source IPv4 (big-endian u32) in the low
+    /// half and the source port in the high half. With the nonblock flag and
+    /// an empty queue the status is `STATUS_AGAIN`; without it the request
+    /// stays pending until a datagram arrives.
+    pub const UDP_RECVFROM: u64 = 15;
+    /// Close `w1` = handle.
+    pub const UDP_CLOSE: u64 = 16;
+    /// Flag for ACCEPT in `w2` bit 0: reply `STATUS_AGAIN` at once when no
+    /// connection is pending instead of parking the request. Callers that
+    /// pass 0 keep the original blocking behaviour, so existing users are
+    /// unaffected.
+    pub const ACCEPT_NONBLOCK: u64 = 1;
     pub const STATUS_OK: u64 = 0;
     pub const STATUS_ERR: u64 = 1;
     pub const STATUS_TIMEOUT: u64 = 2;
     pub const STATUS_REFUSED: u64 = 3;
+    /// A non-blocking operation found nothing ready (empty UDP queue, or
+    /// ACCEPT with [`ACCEPT_NONBLOCK`] and no pending connection).
+    pub const STATUS_AGAIN: u64 = 4;
 }
 
 /// Capability rights bits, as understood by the kernel.

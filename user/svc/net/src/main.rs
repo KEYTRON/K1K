@@ -10,14 +10,17 @@ mod dhcp;
 mod dns;
 mod stack;
 mod tcp;
+mod udp;
 mod virtio;
 
 use alloc::vec::Vec;
 use k1k_rt::{
-    Cap, Message, dev_info, exit, log, mem_map, netproto, send, sleep_ms, try_recv, uptime_ns,
+    Cap, Message, WaitMode, dev_info, dev_irq, exit, irq_bind, log, mem_map, netproto,
+    notify_create, notify_wait, send, sleep_ms, try_recv, uptime_ns,
 };
 use stack::{Event, Stack};
 use tcp::{Fail, MAX_SOCKS, Pump, State, TcpPool};
+use udp::{MAX_PAYLOAD, MAX_UDP_SOCKS, UdpPool};
 use virtio::Nic;
 
 const DEVICE: Cap = Cap(0);
@@ -40,7 +43,38 @@ fn main() -> ! {
         info.vendor,
         info.device
     );
-    let mut nic = match Nic::init(DEVICE) {
+
+    // Routing and reassembly self-test before any traffic flows.
+    if stack::self_test() {
+        log!("route/reassembly self-test: ok");
+    } else {
+        log!("route/reassembly self-test: FAILED");
+    }
+
+    // Bind the device's MSI-X vector 0 to a notification before the device is
+    // set DRIVER_OK, so no interrupt can be missed. Without it the driver
+    // falls back to polling.
+    let irq_notify = match (dev_irq(DEVICE), notify_create()) {
+        (Ok(irq), Ok(notify)) => match irq_bind(irq, notify) {
+            Ok(()) => {
+                log!("virtio-net MSI-X bound");
+                Some(notify)
+            }
+            Err(e) => {
+                log!("virtio-net MSI-X irq_bind failed ({:?}); polling", e);
+                None
+            }
+        },
+        (irq, notify) => {
+            log!(
+                "virtio-net MSI-X unavailable ({:?} / {:?}); polling",
+                irq,
+                notify
+            );
+            None
+        }
+    };
+    let mut nic = match Nic::init(DEVICE, irq_notify.is_some()) {
         Ok(n) => n,
         Err(e) => {
             log!("virtio-net init failed: {:?}", e);
@@ -79,6 +113,7 @@ fn main() -> ! {
     );
 
     let mut net = Stack::new(nic, our_ip, gateway);
+    net.populate_routes(our_ip, lease.mask, gateway);
     if !net.resolve_gateway() {
         log!(
             "gateway {}.{}.{}.{} did not answer ARP",
@@ -134,7 +169,7 @@ fn main() -> ! {
         None => log!("dns: no answer for keytron-prime.org"),
     }
 
-    serve(&mut net, lease.dns)
+    serve(&mut net, lease.dns, irq_notify)
 }
 
 /// Slot 0 is the device, slot 1 the request endpoint.
@@ -166,6 +201,12 @@ fn socket_id(raw: u64) -> Option<usize> {
     (id < MAX_SOCKS as u64).then_some(id as usize)
 }
 
+/// UDP wire handles are one-based so zero remains an unambiguous error value.
+fn udp_socket_id(raw: u64) -> Option<usize> {
+    let id = raw.checked_sub(1)?;
+    (id < MAX_UDP_SOCKS as u64).then_some(id as usize)
+}
+
 enum Pending {
     Connect {
         sock: usize,
@@ -184,6 +225,9 @@ enum Pending {
     },
     Resolve {
         name: Vec<u8>,
+    },
+    UdpRecv {
+        handle: usize,
     },
 }
 
@@ -215,17 +259,21 @@ struct Service<'a> {
     net: &'a mut Stack,
     dns_server: stack::Ip,
     pool: TcpPool,
+    udp: UdpPool,
+    irq_notify: Option<Cap>,
     clients: [Option<NetClient>; MAX_CLIENTS],
     accepts: [Option<AcceptWaiter>; MAX_CLIENTS],
     dns: Option<DnsActive>,
 }
 
 impl<'a> Service<'a> {
-    fn new(net: &'a mut Stack, dns_server: stack::Ip) -> Service<'a> {
+    fn new(net: &'a mut Stack, dns_server: stack::Ip, irq_notify: Option<Cap>) -> Service<'a> {
         Service {
             net,
             dns_server,
             pool: TcpPool::new(),
+            udp: UdpPool::new(),
+            irq_notify,
             clients: core::array::from_fn(|_| None),
             accepts: core::array::from_fn(|_| None),
             dns: None,
@@ -276,6 +324,17 @@ impl<'a> Service<'a> {
         );
         loop {
             let mut worked = false;
+            // Drain MSI-X interrupt notifications so a pending interrupt never
+            // stalls the device; the frames themselves are picked up by the
+            // pump below either way.
+            if let Some(notify) = self.irq_notify {
+                for _ in 0..64 {
+                    if notify_wait(notify, WaitMode::Poll).is_err() {
+                        break;
+                    }
+                    worked = true;
+                }
+            }
             // Drain frames in bounded batches so IPC cannot be starved by a
             // busy network. Every TCP frame goes through the whole pool.
             for _ in 0..64 {
@@ -331,25 +390,32 @@ impl<'a> Service<'a> {
     }
 
     fn on_udp(&mut self, src: stack::Ip, sport: u16, dport: u16, off: usize, len: usize) {
-        if sport != 53 || dport != dns::PORT {
+        // DNS answers belong to the resolver, not to a UDP socket.
+        if sport == 53 && dport == dns::PORT && self.dns.is_some() {
+            let answer = {
+                let Some(active) = self.dns.as_ref() else {
+                    return;
+                };
+                if src != active.server {
+                    return;
+                }
+                dns::answer(&self.net.frame[off..off + len])
+            };
+            if let Some(ip) = answer {
+                let client = self.dns.as_ref().map(|d| d.client);
+                self.dns = None;
+                if let Some(client) = client {
+                    self.finish_resolve(client, netproto::STATUS_OK, u32::from_be_bytes(ip) as u64);
+                }
+            }
             return;
         }
-        let answer = {
-            let Some(active) = self.dns.as_ref() else {
-                return;
-            };
-            if src != active.server {
-                return;
-            }
-            dns::answer(&self.net.frame[off..off + len])
-        };
-        if let Some(ip) = answer {
-            let client = self.dns.as_ref().map(|d| d.client);
-            self.dns = None;
-            if let Some(client) = client {
-                self.finish_resolve(client, netproto::STATUS_OK, u32::from_be_bytes(ip) as u64);
-            }
-        }
+        // Everything else goes to the matching bound UDP socket, if any. The
+        // payload is copied out of the frame so the pool borrow is independent.
+        let mut buf = [0u8; MAX_PAYLOAD];
+        let n = len.min(buf.len());
+        buf[..n].copy_from_slice(&self.net.frame[off..off + n]);
+        self.udp.deliver(src, sport, dport, &buf[..n]);
     }
 
     fn finish_resolve(&mut self, client: usize, status: u64, value: u64) {
@@ -468,8 +534,9 @@ impl<'a> Service<'a> {
             }
             p::ACCEPT => {
                 let listener = socket_id(m.words[1]);
+                let nonblock = m.words[2] & netproto::ACCEPT_NONBLOCK != 0;
                 match listener {
-                    Some(listener) => self.start_accept(idx, listener),
+                    Some(listener) => self.start_accept(idx, listener, nonblock),
                     None => self.reply_client(idx, p::STATUS_ERR, 0, 0),
                 }
             }
@@ -588,6 +655,90 @@ impl<'a> Service<'a> {
                 }
                 self.pump_dns_queue(now);
             }
+            p::UDP_BIND => {
+                let port = m.words[1] as u16;
+                match self.udp.bind(sender, port) {
+                    Some((handle, bound)) => {
+                        self.reply_client(idx, p::STATUS_OK, handle as u64 + 1, bound as u64)
+                    }
+                    None => self.reply_client(idx, p::STATUS_ERR, 0, 0),
+                }
+            }
+            p::UDP_SENDTO => {
+                let Some(handle) = udp_socket_id(m.words[1]) else {
+                    self.reply_client(idx, p::STATUS_ERR, 0, 0);
+                    return;
+                };
+                if !self.owns_udp(idx, handle) {
+                    self.reply_client(idx, p::STATUS_ERR, 0, 0);
+                    return;
+                }
+                let dst = (m.words[2] as u32).to_be_bytes();
+                // The third argument rides in the high half of word 0 (word 3
+                // is the capability slot): (dst_port << 16) | len.
+                let packed = (m.words[0] >> 32) as u32;
+                let dport = (packed >> 16) as u16;
+                let len = (packed & 0xFFFF) as usize;
+                let buf = self.clients[idx].as_ref().and_then(|c| c.buf);
+                let Some((ptr, size)) = buf else {
+                    self.reply_client(idx, p::STATUS_ERR, 0, 0);
+                    return;
+                };
+                if len > size || len > MAX_PAYLOAD {
+                    self.reply_client(idx, p::STATUS_ERR, 0, 0);
+                    return;
+                }
+                let data = unsafe { core::slice::from_raw_parts(ptr, len) };
+                if self.udp.sendto(self.net, handle, dst, dport, data) {
+                    self.reply_client(idx, p::STATUS_OK, len as u64, 0);
+                } else {
+                    self.reply_client(idx, p::STATUS_ERR, 0, 0);
+                }
+            }
+            p::UDP_RECVFROM => {
+                let Some(handle) = udp_socket_id(m.words[1]) else {
+                    self.reply_client(idx, p::STATUS_ERR, 0, 0);
+                    return;
+                };
+                if !self.owns_udp(idx, handle) {
+                    self.reply_client(idx, p::STATUS_ERR, 0, 0);
+                    return;
+                }
+                let nonblock = m.words[2] & 1 != 0;
+                let buf = self.clients[idx].as_ref().and_then(|c| c.buf);
+                let Some((ptr, size)) = buf else {
+                    self.reply_client(idx, p::STATUS_ERR, 0, 0);
+                    return;
+                };
+                let out = unsafe { core::slice::from_raw_parts_mut(ptr, size.min(MAX_PAYLOAD)) };
+                match self.udp.recvfrom(handle, out) {
+                    Some((len, src, sport)) => {
+                        let packed = ((sport as u64) << 32) | u32::from_be_bytes(src) as u64;
+                        self.reply_client(idx, p::STATUS_OK, len as u64, packed);
+                    }
+                    None if nonblock => self.reply_client(idx, p::STATUS_AGAIN, 0, 0),
+                    None => {
+                        // Blocking: park the request until a datagram arrives.
+                        if let Some(c) = self.clients[idx].as_mut() {
+                            c.pending = Some(Pending::UdpRecv { handle });
+                        }
+                    }
+                }
+            }
+            p::UDP_CLOSE => {
+                let Some(handle) = udp_socket_id(m.words[1]) else {
+                    self.reply_client(idx, p::STATUS_ERR, 0, 0);
+                    return;
+                };
+                if !self.owns_udp(idx, handle) {
+                    self.reply_client(idx, p::STATUS_ERR, 0, 0);
+                    return;
+                }
+                self.udp.close(handle);
+                // Wake any blocked RECVFROM waiter on this socket.
+                self.fail_udp_waiters(handle);
+                self.reply_client(idx, p::STATUS_OK, 0, 0);
+            }
             other => {
                 log!("unknown request {} from task {}", other, m.sender);
                 self.reply_client(idx, p::STATUS_ERR, 0, 0);
@@ -600,6 +751,32 @@ impl<'a> Service<'a> {
             return false;
         };
         self.pool.info(sock).is_some_and(|info| info.owner == task)
+    }
+
+    fn owns_udp(&self, client: usize, handle: usize) -> bool {
+        let Some(task) = self.clients[client].as_ref().map(|c| c.task) else {
+            return false;
+        };
+        self.udp
+            .info(handle)
+            .is_some_and(|(owner, _)| owner == task)
+    }
+
+    /// Reply to every blocked UDP_RECVFROM waiter on a closed socket.
+    fn fail_udp_waiters(&mut self, handle: usize) {
+        use netproto as p;
+        for idx in 0..MAX_CLIENTS {
+            let mut reply_to = None;
+            if let Some(c) = self.clients[idx].as_mut()
+                && matches!(c.pending, Some(Pending::UdpRecv { handle: h }) if h == handle)
+            {
+                c.pending = None;
+                reply_to = c.reply_to;
+            }
+            if reply_to.is_some() {
+                reply(reply_to, p::STATUS_ERR, 0, 0);
+            }
+        }
     }
 
     fn begin_send(&mut self, client: usize, sock: usize, off: usize, len: usize, now: u64) {
@@ -671,7 +848,7 @@ impl<'a> Service<'a> {
         }
     }
 
-    fn start_accept(&mut self, client: usize, listener: usize) {
+    fn start_accept(&mut self, client: usize, listener: usize, nonblock: bool) {
         use netproto as p;
         let Some(task) = self.clients[client].as_ref().map(|c| c.task) else {
             self.reply_client(client, p::STATUS_ERR, 0, 0);
@@ -689,6 +866,11 @@ impl<'a> Service<'a> {
             && let Some(peer) = self.pool.mark_accepted(sock, task)
         {
             self.reply_client(client, p::STATUS_OK, wire_id(sock), peer);
+            return;
+        }
+        if nonblock {
+            // Nothing pending and the caller does not want to wait.
+            self.reply_client(client, p::STATUS_AGAIN, 0, 0);
             return;
         }
         let Some(slot) = self.accepts.iter().position(|w| w.is_none()) else {
@@ -813,6 +995,31 @@ impl<'a> Service<'a> {
                         c.pending = Some(Pending::Resolve { name });
                     }
                 }
+                Pending::UdpRecv { handle } => {
+                    if !self.owns_udp(idx, handle) {
+                        self.reply_client(idx, p::STATUS_ERR, 0, 0);
+                        continue;
+                    }
+                    let buf = self.clients[idx].as_ref().and_then(|c| c.buf);
+                    let Some((ptr, size)) = buf else {
+                        self.reply_client(idx, p::STATUS_ERR, 0, 0);
+                        continue;
+                    };
+                    let out =
+                        unsafe { core::slice::from_raw_parts_mut(ptr, size.min(MAX_PAYLOAD)) };
+                    match self.udp.recvfrom(handle, out) {
+                        Some((len, src, sport)) => {
+                            let packed = ((sport as u64) << 32) | u32::from_be_bytes(src) as u64;
+                            self.reply_client(idx, p::STATUS_OK, len as u64, packed);
+                        }
+                        None => {
+                            // Still nothing; keep waiting for a datagram.
+                            if let Some(c) = self.clients[idx].as_mut() {
+                                c.pending = Some(Pending::UdpRecv { handle });
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -889,9 +1096,9 @@ impl<'a> Service<'a> {
     }
 }
 
-/// Answer ARP and ping, and serve TCP/DNS requests for multiple clients.
-fn serve(net: &mut Stack, dns_server: stack::Ip) -> ! {
-    Service::new(net, dns_server).run()
+/// Answer ARP and ping, and serve TCP/UDP/DNS requests for multiple clients.
+fn serve(net: &mut Stack, dns_server: stack::Ip, irq_notify: Option<Cap>) -> ! {
+    Service::new(net, dns_server, irq_notify).run()
 }
 
 k1k_rt::main!(main);

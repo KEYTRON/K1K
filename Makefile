@@ -22,10 +22,11 @@ export WARP_NO_P2P=1
 DISK_MB   ?= 16
 K1FS_MB   ?= 8
 K1SRV_PORT ?= 18080
+K1SRV_UDP_PORT ?= 18081
 
 # Storage the ring-3 blk services drive: NVMe 0 holds the FAT16 /SVC boot
 # volume, NVMe 1 holds the native crash-safe K1FS volume driven by blk1 + k1fs.
-QEMU_NET   = -netdev user,id=net0,hostfwd=tcp:127.0.0.1:$(K1SRV_PORT)-:8080 \
+QEMU_NET   = -netdev user,id=net0,hostfwd=tcp:127.0.0.1:$(K1SRV_PORT)-:8080,hostfwd=udp:127.0.0.1:$(K1SRV_UDP_PORT)-:8081 \
              -device virtio-net-pci,netdev=net0,disable-legacy=on
 QEMU_DISK  = -drive file=$(DISK),if=none,format=raw,id=nvme0 \
              -device nvme,drive=nvme0,serial=K1K-NVME-0001
@@ -248,7 +249,7 @@ run-uefi: iso $(DISK) $(K1FS_DISK)
 test: test-iso $(DISK) $(K1FS_DISK) test-fat test-k1fs
 	@rm -f $(BUILD)/serial.log
 	@sh tools/http-fixture.sh start $(BUILD)
-	@sh tools/k1srv-probe.sh start $(BUILD) $(K1SRV_PORT)
+	@sh tools/k1srv-probe.sh start $(BUILD) $(K1SRV_PORT) $(K1SRV_UDP_PORT)
 	@timeout 90 qemu-system-x86_64 -M q35 -cdrom $(TEST_ISO) -boot d \
 		-display none -serial file:$(BUILD)/serial.log -no-reboot \
 		-device isa-debug-exit,iobase=0xf4,iosize=0x04 $(QEMU_DISK) $(QEMU_K1FS) $(QEMU_NET) $(QEMUFLAGS); \
@@ -269,10 +270,13 @@ test: test-iso $(DISK) $(K1FS_DISK) test-fat test-k1fs
 		&& grep -q 'chello: /README.TXT says "K1K disk image' $(BUILD)/serial.log \
 		&& grep -q 'net\] ping 10.0.2.2: reply' $(BUILD)/serial.log \
 		&& grep -q 'net\] dhcp: leased 10.0.2.15' $(BUILD)/serial.log \
+		&& grep -q 'net\] virtio-net MSI-X bound' $(BUILD)/serial.log \
+		&& grep -q 'net\] route/reassembly self-test: ok' $(BUILD)/serial.log \
 		&& grep -q 'netget: http ok' $(BUILD)/serial.log \
 		&& grep -q 'netget: https ok' $(BUILD)/serial.log \
 		&& grep -q 'netget: curl: ok' $(BUILD)/serial.log \
 		&& grep -q 'k1srv\] k1srv: listening on tcp :8080' $(BUILD)/serial.log \
+		&& grep -q 'k1srv\] k1srv: listening on udp :8081' $(BUILD)/serial.log \
 		&& test -f $(BUILD)/k1srv-probe.ok \
 		&& grep -q 'warpcheck: signed k1k-x86_64 index: ok' $(BUILD)/serial.log \
 		&& grep -q 'warpcheck: tampered index: refused' $(BUILD)/serial.log \

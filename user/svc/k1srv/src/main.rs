@@ -21,6 +21,7 @@ const NET_PAGES: usize = 8;
 const NET_BUF: usize = NET_PAGES * 4096;
 const REQUEST_CAP: usize = 4096;
 const PORT: u16 = 8080;
+const UDP_PORT: u16 = 8081;
 
 struct NetLink {
     net: Cap,
@@ -52,7 +53,13 @@ impl NetLink {
     }
 
     fn ask(&self, op: u64, a: u64, b: u64) -> Option<[u64; 4]> {
-        send(self.net, op, a, b).ok()?;
+        self.ask_raw(op, a, b)
+    }
+
+    /// Send a request with a fully formed first word (some operations pack an
+    /// extra argument into its high half) and wait for the reply.
+    fn ask_raw(&self, w0: u64, w1: u64, w2: u64) -> Option<[u64; 4]> {
+        send(self.net, w0, w1, w2).ok()?;
         let m = recv(self.reply).ok()?;
         Some(m.words)
     }
@@ -94,21 +101,101 @@ fn main() -> ! {
     };
     log!("k1srv: listening on tcp :8080");
 
-    loop {
-        let accepted = link.ask(netproto::ACCEPT, listener, 0);
-        let Some(accepted) = accepted else {
-            sleep_ms(10);
-            continue;
-        };
-        if accepted[0] != netproto::STATUS_OK {
-            sleep_ms(10);
-            continue;
+    // Bind the UDP socket alongside the TCP listener.
+    let udp_handle = loop {
+        let r = link.ask(netproto::UDP_BIND, UDP_PORT as u64, 0);
+        if let Some(r) = r
+            && r[0] == netproto::STATUS_OK
+        {
+            break r[1];
         }
-        let sock = accepted[1];
-        let _peer = accepted[2];
-        serve_connection(&mut link, sock);
-        let _ = link.ask(netproto::SOCK_CLOSE, sock, 0);
+        log!("k1srv: UDP_BIND on :8081 failed; retrying");
+        sleep_ms(100);
+    };
+    log!("k1srv: listening on udp :8081");
+
+    // Interleave both services so neither starves the other: drain any queued
+    // UDP datagrams non-blocking, then poll the TCP listener non-blocking.
+    // While a TCP connection is being served, inbound datagrams wait in the
+    // net service's bounded per-socket ring and are drained on the next pass.
+    loop {
+        loop {
+            match udp_recvfrom(&link, udp_handle) {
+                UdpPoll::Data(len, src_ip, src_port) => {
+                    udp_respond(&mut link, udp_handle, len, src_ip, src_port)
+                }
+                UdpPoll::Empty | UdpPoll::Error => break,
+            }
+        }
+        match accept_nonblock(&link, listener) {
+            Some(sock) => {
+                serve_connection(&mut link, sock);
+                let _ = link.ask(netproto::SOCK_CLOSE, sock, 0);
+            }
+            None => sleep_ms(1),
+        }
     }
+}
+
+/// The result of a non-blocking UDP_RECVFROM poll.
+enum UdpPoll {
+    /// A datagram of `len` bytes is in the shared buffer; (src_ip, src_port).
+    Data(usize, u32, u16),
+    /// The queue is empty (STATUS_AGAIN).
+    Empty,
+    Error,
+}
+
+/// Poll the UDP socket once, non-blocking.
+fn udp_recvfrom(link: &NetLink, handle: u64) -> UdpPoll {
+    let Some(r) = link.ask(netproto::UDP_RECVFROM, handle, 1) else {
+        return UdpPoll::Error;
+    };
+    if r[0] == netproto::STATUS_AGAIN {
+        return UdpPoll::Empty;
+    }
+    if r[0] != netproto::STATUS_OK {
+        return UdpPoll::Error;
+    }
+    let len = (r[1] as usize).min(NET_BUF);
+    let src_ip = r[2] as u32;
+    let src_port = (r[2] >> 32) as u16;
+    UdpPoll::Data(len, src_ip, src_port)
+}
+
+/// Send a datagram back to the given peer.
+fn udp_sendto(link: &mut NetLink, handle: u64, dst_ip: u32, dst_port: u16, data: &[u8]) -> bool {
+    let n = data.len().min(NET_BUF);
+    link.bytes_mut()[..n].copy_from_slice(&data[..n]);
+    // UDP_SENDTO packs (dst_port << 16) | len into the high half of word 0.
+    let packed = ((dst_port as u64) << 16) | n as u64;
+    let r = link.ask_raw(netproto::UDP_SENDTO | (packed << 32), handle, dst_ip as u64);
+    r.is_some_and(|r| r[0] == netproto::STATUS_OK)
+}
+
+/// Answer a received datagram: "PING" -> pong, "STATUS" -> a status line.
+fn udp_respond(link: &mut NetLink, handle: u64, len: usize, src_ip: u32, src_port: u16) {
+    let n = len.min(NET_BUF);
+    let is_ping = link.bytes()[..n].starts_with(b"PING");
+    let is_status = link.bytes()[..n].starts_with(b"STATUS");
+    if is_ping {
+        udp_sendto(link, handle, src_ip, src_port, b"K1SRV-UDP-PONG\n");
+    } else if is_status {
+        let me = info();
+        let line = format!(
+            "K1OS/K1K udp status: up {} ms, utc {}\n",
+            me.uptime_ms,
+            clock_realtime()
+        );
+        udp_sendto(link, handle, src_ip, src_port, line.as_bytes());
+    }
+}
+
+/// Poll the TCP listener once, non-blocking; returns a new socket if a
+/// connection is pending.
+fn accept_nonblock(link: &NetLink, listener: u64) -> Option<u64> {
+    let r = link.ask(netproto::ACCEPT, listener, netproto::ACCEPT_NONBLOCK)?;
+    (r[0] == netproto::STATUS_OK).then_some(r[1])
 }
 
 fn serve_connection(link: &mut NetLink, sock: u64) {
