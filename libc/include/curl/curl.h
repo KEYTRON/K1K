@@ -16,6 +16,13 @@ typedef int CURLcode;
 typedef int CURLoption;
 typedef int CURLINFO;
 
+struct curl_blob {
+    void *data;
+    size_t len;
+    unsigned flags;
+};
+#define CURL_BLOB_COPY 1
+
 struct curl_slist {
     char *data;
     struct curl_slist *next;
@@ -36,8 +43,11 @@ enum {
     CURLE_TOO_MANY_REDIRECTS = 47,
     CURLE_SEND_ERROR = 55,
     CURLE_RECV_ERROR = 56,
+    CURLE_READ_ERROR = 26,
     CURLE_SSL_CONNECT_ERROR = 35,
-    CURLE_BAD_FUNCTION_ARGUMENT = 43
+    CURLE_PEER_FAILED_VERIFICATION = 60,
+    CURLE_BAD_FUNCTION_ARGUMENT = 43,
+    CURLE_OUT_OF_MEMORY = 27
 };
 
 enum {
@@ -55,6 +65,11 @@ enum {
     CURLOPT_FAILONERROR = 45,
     CURLOPT_FOLLOWLOCATION = 52,
     CURLOPT_CAINFO = 10065,
+    CURLOPT_CAINFO_BLOB = 40310,
+    /* K1K extension: the name to check the certificate against, when it is not
+       the host of the URL (the test fixture's certificate has CN=k1k-test and
+       no SAN, and its URL host is an IP literal). */
+    CURLOPT_SSL_SERVER_NAME = 10109,
     CURLOPT_XFERINFODATA = 10057,
     CURLOPT_CONNECTTIMEOUT = 78,
     CURLOPT_XFERINFOFUNCTION = 20219

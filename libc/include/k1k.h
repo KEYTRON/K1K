@@ -13,6 +13,10 @@ _Noreturn void k1kc_exit(int code);
 long k1kc_write(int fd, const void *buf, size_t len);
 int k1kc_getkey(void);
 uint64_t k1kc_uptime_ms(void);
+uint64_t k1kc_uptime_ns(void);
+/* stat through the file service, on whichever volume the path routes to:
+   0 on success, -1 without the capability, -2 unreachable, -3 no such file. */
+int k1kc_stat(const char *path, size_t path_len, uint64_t *out_size, int *out_is_dir);
 int64_t k1kc_time(void);
 uint32_t k1kc_task_id(void);
 void *k1kc_alloc(size_t size);

@@ -42,7 +42,6 @@ void *realloc(void *q, size_t n) {
 
 _Noreturn void exit(int code) { k1kc_exit(code); }
 _Noreturn void abort(void) { k1kc_exit(134); }
-char *getenv(const char *name) { (void)name; return NULL; }
 
 int abs(int x) { return x < 0 ? -x : x; }
 long labs(long x) { return x < 0 ? -x : x; }

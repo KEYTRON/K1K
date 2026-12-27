@@ -81,6 +81,53 @@ pub extern "C" fn k1kc_uptime_ms() -> u64 {
     info().uptime_ms
 }
 
+/// Nanoseconds since boot (the kernel's monotonic clock).
+#[unsafe(no_mangle)]
+pub extern "C" fn k1kc_uptime_ns() -> u64 {
+    k1k_rt::uptime_ns()
+}
+
+/// Size and kind of a file or directory, on whichever volume the path routes
+/// to. 0 on success, -1 without the capability for that volume, -2 when the
+/// file service cannot be reached, -3 when there is no such entry.
+///
+/// # Safety
+/// `path` must be valid for `path_len` bytes; the out-pointers must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn k1kc_stat(
+    path: *const u8,
+    path_len: usize,
+    out_size: *mut u64,
+    out_is_dir: *mut c_int,
+) -> c_int {
+    let Some(path) = fs_path(path, path_len) else {
+        return -3;
+    };
+    let (cap, sub) = route(path);
+    let Some(ep) = granted(cap) else {
+        return -1;
+    };
+    let Ok(mut fs) = FileClient::new(Cap(ep.0), 16) else {
+        return -2;
+    };
+    let r = fs.stat(&sub);
+    fs.disconnect();
+    match r {
+        Ok(st) => {
+            unsafe {
+                if !out_size.is_null() {
+                    *out_size = st.size;
+                }
+                if !out_is_dir.is_null() {
+                    *out_is_dir = st.is_dir as c_int;
+                }
+            }
+            0
+        }
+        Err(_) => -3,
+    }
+}
+
 /// UTC Unix timestamp in seconds.
 #[unsafe(no_mangle)]
 pub extern "C" fn k1kc_time() -> i64 {

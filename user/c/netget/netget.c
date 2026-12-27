@@ -175,11 +175,78 @@ static int curl_tests(void) {
     return ok;
 }
 
+static const char FIXTURE_CA_PEM[] =
+    "-----BEGIN CERTIFICATE-----\n"
+    "MIIBfDCCASOgAwIBAgIUIp6uqsQtLYoCkuW/i2d3jH7h0N8wCgYIKoZIzj0EAwIw\n"
+    "EzERMA8GA1UEAwwIazFrLXRlc3QwIBcNMjYxMDI4MDI1OTEwWhgPMjEyNjEwMDQw\n"
+    "MjU5MTBaMBMxETAPBgNVBAMMCGsxay10ZXN0MFkwEwYHKoZIzj0CAQYIKoZIzj0D\n"
+    "AQcDQgAEO/EN+h4TpBFJIzfwOW3CrCuTaKGF+1WxZlQj9vvzPSyfc6nGYOljULFE\n"
+    "AbiUzr4mOkTweT4/NBGT1dAJq+HdnKNTMFEwHQYDVR0OBBYEFKwPaVAodj3KkxMN\n"
+    "/ppn4UwEypfYMB8GA1UdIwQYMBaAFKwPaVAodj3KkxMN/ppn4UwEypfYMA8GA1Ud\n"
+    "EwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDRwAwRAIgKMqMV4jaXYdyB4Jz3LrmxJHC\n"
+    "SIjx/InhrgJj11usAlUCIEWEd7KpK+1h0TUtUKkOpGGl9JH8XY3nNyMvoNPGjRyl\n"
+    "-----END CERTIFICATE-----\n"
+    ;
+static const char UNTRUSTED_CA_PEM[] =
+    "-----BEGIN CERTIFICATE-----\n"
+    "MIIBZTCCAQqgAwIBAgIUQfKc6JUlBDPxZrZwfEEVTVdujQowCgYIKoZIzj0EAwIw\n"
+    "GDEWMBQGA1UEAwwNazFrLXVudHJ1c3RlZDAeFw0yNjEyMjcyMTE0MTZaFw0zNjEy\n"
+    "MjQyMTE0MTZaMBgxFjAUBgNVBAMMDWsxay11bnRydXN0ZWQwWTATBgcqhkjOPQIB\n"
+    "BggqhkjOPQMBBwNCAASuMNcySC6AIwEXOoTDtneTSlVoT1RhF/baAXf/L6VAzLT7\n"
+    "Uo+sb8bwxef6zctc/WYoLkg3riygJWuAZepROyWYozIwMDAdBgNVHQ4EFgQUdzSg\n"
+    "zIM0/AbX2DDCo4d88fgwYrkwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNJ\n"
+    "ADBGAiEAueWN0SLApOeKR1yywvUfRHuiwHegXtv7LjxGWazlwwACIQCxNfpqzHnk\n"
+    "rk6soadgqRzEaUQDB0xvTDvYFWXh2wYzEg==\n"
+    "-----END CERTIFICATE-----\n"
+    ;
+/* ---- HTTP/1.1 chunked bodies and X.509 chain validation ---- */
+
+static int chunked_test(void) {
+    struct sink s;
+    long code = 0;
+    int rc = fetch("http://10.0.2.2:18791/chunked", &s, 0, 0, 0, &code);
+    int ok = rc == CURLE_OK && code == 200 && s.len == 15 && memcmp(s.data, "K1K-CHUNKED-OK\n", 15) == 0;
+    printf("netget: http11/chunked: %s\n", ok ? "ok" : "FAILED");
+    return ok;
+}
+
+static int fetch_ca(const char *url, struct curl_blob *blob, struct sink *s, long *code) {
+    memset(s, 0, sizeof *s);
+    CURL *h = curl_easy_init();
+    curl_easy_setopt(h, CURLOPT_URL, url);
+    curl_easy_setopt(h, CURLOPT_USERAGENT, "netget/1");
+    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, collect);
+    curl_easy_setopt(h, CURLOPT_WRITEDATA, s);
+    curl_easy_setopt(h, CURLOPT_TIMEOUT, 20L);
+    curl_easy_setopt(h, CURLOPT_CAINFO_BLOB, blob);
+    int rc = curl_easy_perform(h);
+    curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, code);
+    curl_easy_cleanup(h);
+    return rc;
+}
+
+static int ca_tests(void) {
+    struct sink s;
+    long code = 0;
+    struct curl_blob good = { (void *)FIXTURE_CA_PEM, sizeof FIXTURE_CA_PEM - 1, CURL_BLOB_COPY };
+    int rc = fetch_ca("https://10.0.2.2:18792/k1k-net.txt", &good, &s, &code);
+    int ok = rc == CURLE_OK && code == 200 && strstr(s.data, "K1K-NET-OK") != NULL;
+    printf("netget: tls/x509-ca: %s\n", ok ? "ok" : "FAILED");
+    struct curl_blob untrusted = { (void *)UNTRUSTED_CA_PEM, sizeof UNTRUSTED_CA_PEM - 1, CURL_BLOB_COPY };
+    long code2 = 0;
+    int rc2 = fetch_ca("https://10.0.2.2:18792/k1k-net.txt", &untrusted, &s, &code2);
+    int refused = rc2 == CURLE_PEER_FAILED_VERIFICATION;
+    printf("netget: tls/untrusted-ca: %s\n", refused ? "refused" : "FAILED (accepted)");
+    return ok && refused;
+}
+
 int main(void) {
     int a = plain();
     if (a) printf("netget: http ok\n");
     int b = secure();
     if (b) printf("netget: https ok\n");
     int c = curl_tests();
-    return a && b && c ? 0 : 1;
+    int d = chunked_test();
+    int e = ca_tests();
+    return a && b && c && d && e ? 0 : 1;
 }

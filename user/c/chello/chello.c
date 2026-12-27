@@ -11,6 +11,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <time.h>
+#include <sys/time.h>
+#include <fcntl.h>
 #include <k1k.h>
 
 static int by_value(const void *a, const void *b) {
@@ -99,6 +101,56 @@ int main(void) {
         return 1;
     }
     printf("chello: rtc/rng: ok\n");
+
+    /* The POSIX layer: environment, clocks, stat and descriptors. */
+    int env_ok = getenv("OS") && strcmp(getenv("OS"), "K1OS") == 0
+              && setenv("K1K_TEST", "one", 1) == 0 && strcmp(getenv("K1K_TEST"), "one") == 0
+              && setenv("K1K_TEST", "two", 0) == 0 && strcmp(getenv("K1K_TEST"), "one") == 0
+              && setenv("K1K_TEST", "two", 1) == 0 && strcmp(getenv("K1K_TEST"), "two") == 0
+              && unsetenv("K1K_TEST") == 0 && getenv("K1K_TEST") == NULL
+              && setenv("BAD=NAME", "x", 1) == -1 && errno == EINVAL;
+    struct timespec ts_r, ts_m;
+    struct timeval tv;
+    int clock_ok = clock_gettime(CLOCK_REALTIME, &ts_r) == 0
+                && clock_gettime(CLOCK_MONOTONIC, &ts_m) == 0
+                && gettimeofday(&tv, NULL) == 0
+                && ts_r.tv_sec > 1767225600 && tv.tv_sec == ts_r.tv_sec
+                && ts_m.tv_nsec >= 0 && ts_m.tv_nsec < 1000000000;
+    struct stat st;
+    int stat_ok = stat("/README.TXT", &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
+    int fd = open("/README.TXT", O_RDONLY);
+    int read_ok = 0;
+    if (fd >= 0) {
+        char tail[8];
+        long end = lseek(fd, 0, SEEK_END);
+        long at = lseek(fd, 2, SEEK_SET);
+        ssize_t got = read(fd, tail, 4);
+        struct stat fst;
+        read_ok = end > 2 && at == 2 && got == 4 && fstat(fd, &fst) == 0 && fst.st_size == st.st_size;
+        close(fd);
+    }
+    int write_ok = 0;
+    fd = open("/POSIX.TXT", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) {
+        const char *msg = "posix\n";
+        write_ok = write(fd, msg, 6) == 6 && close(fd) == 0;
+        int rfd = open("/POSIX.TXT", O_RDONLY);
+        if (rfd >= 0) {
+            char back[8] = { 0 };
+            write_ok = write_ok && read(rfd, back, 6) == 6 && memcmp(back, msg, 6) == 0;
+            close(rfd);
+        } else {
+            write_ok = 0;
+        }
+        if (unlink("/POSIX.TXT") != 0) write_ok = 0;
+    }
+    if (env_ok && clock_ok && stat_ok && read_ok && write_ok) {
+        printf("chello: posix/env/clock: ok\n");
+    } else {
+        printf("chello: posix/env/clock: FAILED (env %d clock %d stat %d read %d write %d)\n",
+               env_ok, clock_ok, stat_ok, read_ok, write_ok);
+        return 1;
+    }
     printf("chello: done\n");
     return 0;
 }

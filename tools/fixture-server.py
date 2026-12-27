@@ -12,7 +12,29 @@ import threading
 
 root = sys.argv[1]
 here = os.path.dirname(os.path.abspath(__file__))
-handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=root)
+
+
+class Handler(http.server.SimpleHTTPRequestHandler):
+    """Everything SimpleHTTPRequestHandler serves, plus /chunked: an
+    HTTP/1.1 response whose body arrives in three Transfer-Encoding chunks."""
+
+    protocol_version = "HTTP/1.1"
+
+    def do_GET(self):
+        if self.path.split("?")[0] == "/chunked":
+            self.send_response(200, "OK")
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            for piece in (b"K1K-", b"CHUNKED-", b"OK\n"):
+                self.wfile.write(b"%x\r\n" % len(piece) + piece + b"\r\n")
+            self.wfile.write(b"0\r\n\r\n")
+            self.close_connection = True
+            return
+        super().do_GET()
+
+
+handler = functools.partial(Handler, directory=root)
 handler.log_message = lambda *a, **k: None  # type: ignore
 
 plain = http.server.ThreadingHTTPServer(("127.0.0.1", 18791), handler)

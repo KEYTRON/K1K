@@ -6,6 +6,8 @@
  * be protected some other way, as WARP's signed indexes and hashes are. */
 #include <curl/curl.h>
 #include <k1k.h>
+#include <k1k_chunked.h>
+#include <time.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,6 +26,10 @@ struct easy {
     void *write_data;
     curl_xferinfo_callback progress_fn;
     void *progress_data;
+    char *cainfo;
+    struct curl_blob ca_blob;
+    int ca_blob_set;
+    char *ssl_name;
     long timeout_s, connect_timeout_s;
     int follow, fail_on_error, no_progress, nobody;
     long response_code;
@@ -85,6 +91,9 @@ void curl_easy_cleanup(CURL *h) {
     free(e->url);
     free(e->user_agent);
     free(e->post);
+    free(e->cainfo);
+    free(e->ssl_name);
+    if (e->ca_blob_set) free(e->ca_blob.data);
     free(e);
 }
 
@@ -108,7 +117,20 @@ CURLcode curl_easy_setopt(CURL *h, CURLoption opt, ...) {
     case CURLOPT_FAILONERROR: e->fail_on_error = va_arg(ap, long) != 0; break;
     case CURLOPT_NOPROGRESS: e->no_progress = va_arg(ap, long) != 0; break;
     case CURLOPT_NOBODY: e->nobody = va_arg(ap, long) != 0; break;
-    case CURLOPT_CAINFO: (void)va_arg(ap, const char *); break;
+    case CURLOPT_CAINFO: free(e->cainfo); e->cainfo = dup(va_arg(ap, const char *)); break;
+    case CURLOPT_CAINFO_BLOB: {
+        struct curl_blob *b = va_arg(ap, struct curl_blob *);
+        if (!b || !b->data) { rc = CURLE_BAD_FUNCTION_ARGUMENT; break; }
+        if (e->ca_blob_set) free(e->ca_blob.data);
+        e->ca_blob.data = malloc(b->len ? b->len : 1);
+        if (!e->ca_blob.data) { rc = CURLE_OUT_OF_MEMORY; break; }
+        memcpy(e->ca_blob.data, b->data, b->len);
+        e->ca_blob.len = b->len;
+        e->ca_blob.flags = b->flags;
+        e->ca_blob_set = 1;
+        break;
+    }
+    case CURLOPT_SSL_SERVER_NAME: free(e->ssl_name); e->ssl_name = dup(va_arg(ap, const char *)); break;
     case CURLOPT_LOW_SPEED_LIMIT:
     case CURLOPT_LOW_SPEED_TIME: (void)va_arg(ap, long); break;
     default: rc = CURLE_BAD_FUNCTION_ARGUMENT;
@@ -144,6 +166,8 @@ const char *curl_easy_strerror(CURLcode c) {
     case CURLE_RECV_ERROR: return "Failure when receiving data from the peer";
     case CURLE_SSL_CONNECT_ERROR: return "SSL connect error";
     case CURLE_BAD_FUNCTION_ARGUMENT: return "A libcurl function was given a bad argument";
+    case CURLE_READ_ERROR: return "Failed reading the input file";
+    case CURLE_PEER_FAILED_VERIFICATION: return "SSL peer certificate or SSH remote key was not OK";
     default: return "Unknown error";
     }
 }
@@ -267,6 +291,193 @@ static int dotted_quad(const char *s, uint32_t *ip) {
     return 1;
 }
 
+/* ---- trust anchors from a PEM bundle ------------------------------------ */
+
+/* A PEM bundle turned into BearSSL trust anchors. The decoded certificates'
+   distinguished names and public keys are copied out of the decoder, which
+   reuses its buffers for the next certificate. */
+struct ca_ctx {
+    br_x509_trust_anchor *ta;
+    size_t num;
+    unsigned char **allocs;
+    size_t nallocs;
+    unsigned char *dn;
+    size_t dn_len, dn_cap;
+};
+
+static void ca_init(struct ca_ctx *ca) { memset(ca, 0, sizeof *ca); }
+
+static void ca_free(struct ca_ctx *ca) {
+    for (size_t i = 0; i < ca->nallocs; i++) free(ca->allocs[i]);
+    free(ca->allocs);
+    free(ca->ta);
+    free(ca->dn);
+    memset(ca, 0, sizeof *ca);
+}
+
+static void *ca_keep(struct ca_ctx *ca, void *p) {
+    if (!p) return NULL;
+    unsigned char **t = realloc(ca->allocs, (ca->nallocs + 1) * sizeof *t);
+    if (!t) { free(p); return NULL; }
+    ca->allocs = t;
+    ca->allocs[ca->nallocs++] = p;
+    return p;
+}
+
+static void ca_append_dn(void *ctx, const void *buf, size_t len) {
+    struct ca_ctx *ca = ctx;
+    if (ca->dn_len + len > ca->dn_cap) {
+        size_t cap = ca->dn_cap ? ca->dn_cap * 2 : 256;
+        while (cap < ca->dn_len + len) cap *= 2;
+        unsigned char *t = realloc(ca->dn, cap);
+        if (!t) return;
+        ca->dn = t;
+        ca->dn_cap = cap;
+    }
+    memcpy(ca->dn + ca->dn_len, buf, len);
+    ca->dn_len += len;
+}
+
+struct pem_dest {
+    br_x509_decoder_context dc;
+    struct ca_ctx *ca;
+    int active;
+};
+
+static void pem_data(void *ctx, const void *src, size_t len) {
+    struct pem_dest *d = ctx;
+    if (d->active) br_x509_decoder_push(&d->dc, src, len);
+}
+
+static int ca_add(struct ca_ctx *ca, br_x509_decoder_context *dc) {
+    const br_x509_pkey *pk = br_x509_decoder_get_pkey(dc);
+    if (!pk) return -1;
+    unsigned char *dn = ca_keep(ca, malloc(ca->dn_len ? ca->dn_len : 1));
+    if (!dn) return -1;
+    memcpy(dn, ca->dn, ca->dn_len);
+
+    br_x509_pkey key = *pk;
+    if (pk->key_type == BR_KEYTYPE_EC) {
+        unsigned char *q = ca_keep(ca, malloc(pk->key.ec.qlen ? pk->key.ec.qlen : 1));
+        if (!q) return -1;
+        memcpy(q, pk->key.ec.q, pk->key.ec.qlen);
+        key.key.ec.q = q;
+    } else if (pk->key_type == BR_KEYTYPE_RSA) {
+        unsigned char *n = ca_keep(ca, malloc(pk->key.rsa.nlen + pk->key.rsa.elen));
+        if (!n) return -1;
+        memcpy(n, pk->key.rsa.n, pk->key.rsa.nlen);
+        memcpy(n + pk->key.rsa.nlen, pk->key.rsa.e, pk->key.rsa.elen);
+        key.key.rsa.n = n;
+        key.key.rsa.e = n + pk->key.rsa.nlen;
+    } else {
+        return -1;
+    }
+
+    br_x509_trust_anchor *t = realloc(ca->ta, (ca->num + 1) * sizeof *t);
+    if (!t) return -1;
+    ca->ta = t;
+    ca->ta[ca->num].dn.data = dn;
+    ca->ta[ca->num].dn.len = ca->dn_len;
+    ca->ta[ca->num].pkey = key;
+    ca->ta[ca->num].flags = BR_X509_TA_CA;
+    ca->num++;
+    return 0;
+}
+
+/* Parse every CERTIFICATE block of a PEM bundle into a trust anchor. */
+static void ca_add_pem(struct ca_ctx *ca, const unsigned char *pem, size_t len) {
+    br_pem_decoder_context pc;
+    struct pem_dest d;
+    d.ca = ca;
+    d.active = 0;
+    br_pem_decoder_init(&pc);
+    br_pem_decoder_setdest(&pc, pem_data, &d);
+    size_t pos = 0;
+    while (pos < len) {
+        size_t n = br_pem_decoder_push(&pc, pem + pos, len - pos);
+        pos += n;
+        int ev = br_pem_decoder_event(&pc);
+        if (ev == 0) {
+            if (n == 0) break;
+            continue;
+        }
+        if (ev == BR_PEM_BEGIN_OBJ) {
+            const char *name = br_pem_decoder_name(&pc);
+            d.active = name && strcmp(name, "CERTIFICATE") == 0;
+            if (d.active) {
+                ca->dn_len = 0;
+                br_x509_decoder_init(&d.dc, ca_append_dn, ca);
+            }
+        } else if (ev == BR_PEM_END_OBJ) {
+            if (d.active && br_x509_decoder_last_error(&d.dc) == 0) ca_add(ca, &d.dc);
+            d.active = 0;
+        } else {
+            d.active = 0;
+        }
+    }
+}
+
+static CURLcode load_ca(struct easy *e, struct ca_ctx *ca) {
+    if (e->ca_blob_set) {
+        ca_add_pem(ca, e->ca_blob.data, e->ca_blob.len);
+        return ca->num ? CURLE_OK : CURLE_SSL_CONNECT_ERROR;
+    }
+    if (!e->cainfo) return CURLE_OK;
+    FILE *f = fopen(e->cainfo, "rb");
+    if (!f) return CURLE_READ_ERROR;
+    size_t cap = 8192, len = 0;
+    unsigned char *buf = malloc(cap);
+    if (!buf) { fclose(f); return CURLE_READ_ERROR; }
+    for (;;) {
+        if (len == cap) {
+            unsigned char *t = realloc(buf, cap * 2);
+            if (!t) { free(buf); fclose(f); return CURLE_READ_ERROR; }
+            buf = t;
+            cap *= 2;
+        }
+        size_t got = fread(buf + len, 1, cap - len, f);
+        if (got == 0) break;
+        len += got;
+    }
+    fclose(f);
+    ca_add_pem(ca, buf, len);
+    free(buf);
+    return ca->num ? CURLE_OK : CURLE_SSL_CONNECT_ERROR;
+}
+
+/* A TLS failure is a verification failure when BearSSL blames the X.509
+   engine (its errors live in the 256..511 range). */
+static CURLcode tls_error(struct conn *c) {
+    int err = br_ssl_engine_last_error(&c->sc.eng);
+    return (err >= 256 && err < 512) ? CURLE_PEER_FAILED_VERIFICATION : CURLE_SSL_CONNECT_ERROR;
+}
+
+struct body_sink {
+    struct easy *e;
+    curl_off_t total;
+    CURLcode result;
+};
+
+static int chunk_sink(void *ctx, const unsigned char *data, size_t n) {
+    struct body_sink *s = ctx;
+    struct easy *e = s->e;
+    if (e->nobody) return 0;
+    if (e->write_fn && e->write_fn((char *)data, 1, n, e->write_data) != n) {
+        s->result = CURLE_WRITE_ERROR;
+        return -1;
+    }
+    s->total += (curl_off_t)n;
+    if (!e->no_progress && e->progress_fn && e->progress_fn(e->progress_data, 0, s->total, 0, 0) != 0) {
+        s->result = CURLE_ABORTED_BY_CALLBACK;
+        return -1;
+    }
+    return 0;
+}
+
+static int deliver(struct body_sink *s, const char *data, size_t n) {
+    return n ? chunk_sink(s, (const unsigned char *)data, n) : 0;
+}
+
 /* ---- the transfer ------------------------------------------------------- */
 
 static int ci_prefix(const char *line, const char *name) {
@@ -293,15 +504,31 @@ static CURLcode transfer(struct easy *e, const struct url *u, char *location, si
 
     memset(&c, 0, sizeof c);
     c.tls = u->tls;
+    struct ca_ctx ca;
+    ca_init(&ca);
     if (c.tls) {
         unsigned char seed[32];
-        br_ssl_client_init_full(&c.sc, &c.xc, NULL, 0);
-        c.aa.vtable = &accept_any_class;
-        br_ssl_engine_set_x509(&c.sc.eng, &c.aa.vtable);
+        CURLcode ca_rc = load_ca(e, &ca);
+        if (ca_rc != CURLE_OK) { ca_free(&ca); k1kc_net_close(); return ca_rc; }
+        if (ca.num) {
+            /* Real chain validation: the trust anchors from the CA bundle,
+               and the CMOS clock, so validity dates are checked too. */
+            br_ssl_client_init_full(&c.sc, &c.xc, ca.ta, ca.num);
+            time_t now = time(NULL);
+            br_x509_minimal_set_time(&c.xc, (uint32_t)(now / 86400) + 719528u, (uint32_t)(now % 86400));
+        } else {
+            br_ssl_client_init_full(&c.sc, &c.xc, NULL, 0);
+            c.aa.vtable = &accept_any_class;
+            br_ssl_engine_set_x509(&c.sc.eng, &c.aa.vtable);
+        }
         br_ssl_engine_set_buffer(&c.sc.eng, c.iobuf, sizeof c.iobuf, 1);
         k1kc_entropy(seed, sizeof seed);
         br_ssl_engine_inject_entropy(&c.sc.eng, seed, sizeof seed);
-        br_ssl_client_reset(&c.sc, u->host, 0);
+        /* An IP literal has no name in the certificate to check against, and
+           the fixture certificate carries no SAN; a name is checked whenever
+           one is known. */
+        const char *name = e->ssl_name ? e->ssl_name : (dotted_quad(u->host, &ip) ? NULL : u->host);
+        br_ssl_client_reset(&c.sc, name, 0);
         br_sslio_init(&c.io, &c.sc.eng, low_read, NULL, low_write, NULL);
     }
 
@@ -309,7 +536,7 @@ static CURLcode transfer(struct easy *e, const struct url *u, char *location, si
     static char req[4096];
     size_t n = 0;
     const char *method = e->nobody ? "HEAD" : (e->post ? "POST" : "GET");
-    n += (size_t)snprintf(req + n, sizeof req - n, "%s %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: %s\r\nAccept: */*\r\nConnection: close\r\n",
+    n += (size_t)snprintf(req + n, sizeof req - n, "%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\nAccept: */*\r\nConnection: close\r\n",
                           method, u->path, u->host, e->user_agent ? e->user_agent : "k1k-curl");
     for (struct curl_slist *h = e->headers; h && n < sizeof req - 64; h = h->next)
         n += (size_t)snprintf(req + n, sizeof req - n, "%s\r\n", h->data);
@@ -319,17 +546,19 @@ static CURLcode transfer(struct easy *e, const struct url *u, char *location, si
     if (n >= sizeof req) { k1kc_net_close(); return CURLE_SEND_ERROR; }
     if (conn_send(&c, req, n) < 0 || (post_len && conn_send(&c, e->post, post_len) < 0)) {
         k1kc_net_close();
-        return c.tls ? CURLE_SSL_CONNECT_ERROR : CURLE_SEND_ERROR;
+        ca_free(&ca);
+        return c.tls ? tls_error(&c) : CURLE_SEND_ERROR;
     }
 
     /* Headers. */
     static char head[HDR_MAX];
     size_t have = 0, body_at = 0;
+    int chunked = 0;
     for (;;) {
         if (have >= sizeof head - 1) { k1kc_net_close(); return CURLE_RECV_ERROR; }
         long r = conn_recv(&c, head + have, sizeof head - 1 - have);
-        if (r == -2) { k1kc_net_close(); return CURLE_OPERATION_TIMEDOUT; }
-        if (r <= 0) { k1kc_net_close(); return CURLE_RECV_ERROR; }
+        if (r == -2) { k1kc_net_close(); ca_free(&ca); return CURLE_OPERATION_TIMEDOUT; }
+        if (r <= 0) { k1kc_net_close(); ca_free(&ca); return c.tls ? tls_error(&c) : CURLE_RECV_ERROR; }
         have += (size_t)r;
         head[have] = 0;
         char *end = strstr(head, "\r\n\r\n");
@@ -341,7 +570,13 @@ static CURLcode transfer(struct easy *e, const struct url *u, char *location, si
         if (sp) e->response_code = strtol(sp + 1, NULL, 10);
     }
     location[0] = 0;
-    for (char *line = strstr(head, "\r\n"); line; line = strstr(line + 2, "\r\n"))
+    for (char *line = strstr(head, "\r\n"); line; line = strstr(line + 2, "\r\n")) {
+        if (ci_prefix(line + 2, "transfer-encoding:")) {
+            const char *v = line + 2 + 18;
+            while (*v == ' ') v++;
+            for (const char *p = v; *p && *p != '\r'; p++)
+                if (ci_prefix(p, "chunked")) chunked = 1;
+        }
         if (ci_prefix(line + 2, "location:")) {
             const char *v = line + 2 + 9;
             while (*v == ' ') v++;
@@ -349,29 +584,36 @@ static CURLcode transfer(struct easy *e, const struct url *u, char *location, si
             while (v[i] && v[i] != '\r' && i < location_max - 1) { location[i] = v[i]; i++; }
             location[i] = 0;
         }
+    }
     if (e->follow && location[0] && e->response_code >= 300 && e->response_code < 400) {
         *redirect = 1;
         k1kc_net_close();
+        ca_free(&ca);
         return CURLE_OK;
     }
     if (e->fail_on_error && e->response_code >= 400) {
         k1kc_net_close();
+        ca_free(&ca);
         return CURLE_HTTP_RETURNED_ERROR;
     }
 
-    /* Body: what came with the headers, then the rest until the peer closes. */
-    curl_off_t total = 0;
+    /* Body: what came with the headers, then the rest until the peer closes
+       (or, with chunked transfer coding, until the terminating chunk). */
+    struct body_sink sink = { e, 0, CURLE_OK };
     CURLcode result = CURLE_OK;
     size_t chunk = have - body_at;
     char *data = head + body_at;
+    k1k_chunked dec;
+    k1k_chunked_init(&dec);
     for (;;) {
-        if (chunk && !e->nobody) {
-            if (e->write_fn) {
-                if (e->write_fn(data, 1, chunk, e->write_data) != chunk) { result = CURLE_WRITE_ERROR; break; }
-            }
-            total += (curl_off_t)chunk;
-            if (!e->no_progress && e->progress_fn && e->progress_fn(e->progress_data, 0, total, 0, 0) != 0) {
-                result = CURLE_ABORTED_BY_CALLBACK;
+        if (chunk) {
+            if (chunked) {
+                size_t consumed = 0;
+                int r = k1k_chunked_push(&dec, (const unsigned char *)data, chunk, chunk_sink, &sink, &consumed);
+                if (r < 0) { result = sink.result != CURLE_OK ? sink.result : CURLE_RECV_ERROR; break; }
+                if (r == 1) break;
+            } else if (deliver(&sink, data, chunk) != 0) {
+                result = sink.result;
                 break;
             }
         }
@@ -386,6 +628,7 @@ static CURLcode transfer(struct easy *e, const struct url *u, char *location, si
     }
     if (c.tls && result == CURLE_OK) br_sslio_close(&c.io);
     k1kc_net_close();
+    ca_free(&ca);
     return result;
 }
 
