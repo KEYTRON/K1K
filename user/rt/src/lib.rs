@@ -161,9 +161,10 @@ pub mod blkproto {
     pub const MAX_BLOCKS: u64 = 16;
 }
 
-/// Wire protocol of the `net` service: one TCP connection at a time, data in a
-/// memory object the client registers (like `blkproto`). Every request gets a
-/// reply `(status, value, 0)` on the client's reply endpoint.
+/// Wire protocol of the `net` service. Data travels in a memory object the
+/// client registers (like `blkproto`). Every request gets a reply on the
+/// client's reply endpoint; server operations may complete after later packets
+/// have been pumped, so a waiting client does not block other clients.
 pub mod netproto {
     /// Attach a shared buffer (memory capability; page count in the high half of w0).
     pub const REGISTER_BUF: u64 = 1;
@@ -180,6 +181,19 @@ pub mod netproto {
     /// Resolve the name of `w2` bytes at buffer offset `w1`; reply value = the
     /// IPv4 address as a big-endian u32 (status `STATUS_ERR` if it has none).
     pub const RESOLVE: u64 = 7;
+    /// Bind a listening TCP socket: `w1` = port. Reply value = listener id.
+    pub const LISTEN: u64 = 8;
+    /// Wait for an inbound connection on `w1` = listener id. Reply value =
+    /// socket id, word 2 = peer IPv4 (big-endian) << 16 | peer port.
+    pub const ACCEPT: u64 = 9;
+    /// Send on an explicit socket: `w1` = (sock_id << 32) | buffer offset,
+    /// `w2` = length. Reply value = bytes sent.
+    pub const SOCK_SEND: u64 = 10;
+    /// Receive on an explicit socket with the same packed `w1` as SOCK_SEND;
+    /// `w2` = maximum length. Reply value = bytes received (0 = EOF).
+    pub const SOCK_RECV: u64 = 11;
+    /// Close `w1` = sock_id, sending FIN when the connection is established.
+    pub const SOCK_CLOSE: u64 = 12;
     pub const STATUS_OK: u64 = 0;
     pub const STATUS_ERR: u64 = 1;
     pub const STATUS_TIMEOUT: u64 = 2;

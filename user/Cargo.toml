@@ -11,6 +11,7 @@ members = [
     "svc/revoke",
     "svc/blk",
     "svc/net",
+    "svc/k1srv",
     "svc/fs",
     "svc/k1fs",
     "svc/fatwrite",

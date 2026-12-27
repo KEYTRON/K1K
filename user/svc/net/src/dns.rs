@@ -1,13 +1,18 @@
 //! A stub resolver: one A-record question over UDP to the DHCP-provided server.
 
+extern crate alloc;
+
+use alloc::vec::Vec;
 use k1k_rt::{sleep_ms, uptime_ns};
 
 use crate::stack::{Event, Ip, Stack};
 
 const ID: u16 = 0x4B44;
-const PORT: u16 = 40053;
+pub const PORT: u16 = 40053;
 
-pub fn resolve(s: &mut Stack, server: Ip, name: &str) -> Option<Ip> {
+/// Build the single question used by both the boot-time resolver and the
+/// asynchronous resolver in the service loop.
+pub fn query(name: &str) -> Option<Vec<u8>> {
     let mut q = [0u8; 300];
     q[0..2].copy_from_slice(&ID.to_be_bytes());
     q[2..4].copy_from_slice(&0x0100u16.to_be_bytes()); // recursion desired
@@ -24,9 +29,14 @@ pub fn resolve(s: &mut Stack, server: Ip, name: &str) -> Option<Ip> {
     o += 1; // root label
     q[o..o + 4].copy_from_slice(&[0, 1, 0, 1]); // type A, class IN
     o += 4;
+    Some(q[..o].to_vec())
+}
 
+/// Resolve during boot, before the multi-socket service loop exists.
+pub fn resolve(s: &mut Stack, server: Ip, name: &str) -> Option<Ip> {
+    let q = query(name)?;
     for _ in 0..3 {
-        s.send_udp(server, PORT, 53, &q[..o]);
+        s.send_udp(server, PORT, 53, &q);
         let start = uptime_ns();
         while uptime_ns() - start < 1_500_000_000 {
             if let Event::Udp {
@@ -48,7 +58,7 @@ pub fn resolve(s: &mut Stack, server: Ip, name: &str) -> Option<Ip> {
 }
 
 /// The first A record in a response to our question.
-fn answer(r: &[u8]) -> Option<Ip> {
+pub fn answer(r: &[u8]) -> Option<Ip> {
     if r.len() < 12 || r[0..2] != ID.to_be_bytes() || r[2] & 0x80 == 0 || r[3] & 15 != 0 {
         return None;
     }
