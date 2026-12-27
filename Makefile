@@ -267,6 +267,7 @@ test: test-iso $(DISK) $(K1FS_DISK) test-fat test-k1fs
 		&& grep -q 'revoke\] capability revocation ok' $(BUILD)/serial.log \
 		&& grep -q 'superv\] task [0-9]* lost [0-9]* capability slot' $(BUILD)/serial.log \
 		&& grep -q 'cap\] withdrew' $(BUILD)/serial.log \
+		&& grep -qE 'sched\] ring-3 preemption \(ret_from_user\): ok \([1-9][0-9]* preempts\)' $(BUILD)/serial.log \
 		&& grep -q 'kbd\] keyboard driver online (ring 3, IRQ 1 via notification)' $(BUILD)/serial.log \
 		&& grep -q 'sh\] shell online' $(BUILD)/serial.log \
 		&& grep -q 'chello: /README.TXT says "K1K disk image' $(BUILD)/serial.log \

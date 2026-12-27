@@ -184,10 +184,15 @@ pub fn on_ipi() {
         None => {}
     }
     // Only where returning is an ordinary `ret`; see `sched::may_switch_here`.
-    // Otherwise the request waits for this CPU's next syscall, which is where
-    // it is acted on.
-    if resched && crate::sched::may_switch_here() {
-        crate::sched::schedule();
+    // Otherwise the request must stay pending for the trap return path
+    // (`ret_from_user` in `trap_dispatch`) or the next syscall — so put the
+    // flag back rather than dropping it.
+    if resched {
+        if crate::sched::may_switch_here() {
+            crate::sched::schedule();
+        } else {
+            pc.resched.store(true, Ordering::Release);
+        }
     }
     apic::eoi();
 }

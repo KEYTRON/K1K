@@ -68,12 +68,15 @@ pub struct PerCpu {
     pub resched: AtomicBool,
     /// Set while a trap is being handled that was taken from ring 3.
     ///
-    /// A task interrupted in user code cannot be suspended from inside the trap
-    /// and resumed by the context switch: the switch saves a stack pointer into
-    /// the middle of the trap's frame, and the `ret` that ends the switch would
-    /// jump to the trap stub's saved frame pointer instead of a return address.
-    /// The scheduler checks this and leaves such a task alone until it is back in
-    /// ordinary kernel code, where returning is a normal `ret`.
+    /// While this is set, `on_tick()` / `on_ipi()` must not call `schedule()`
+    /// directly: the switch would save a stack pointer into the middle of the
+    /// IRQ handler's frame, before EOI, with nested state that a resumed
+    /// context switch cannot untangle. Instead they set `resched`, and the
+    /// trap return path (`ret_from_user`, at the end of `trap_dispatch` after
+    /// the handler has returned and sent EOI) acts on it — that is a safe
+    /// point where the return chain through `trap_common`'s `iretq` is an
+    /// ordinary call/ret sequence. The syscall dispatcher also checks
+    /// `resched` as a fallback.
     pub in_user_trap: bool,
     /// TSC reading taken on the same tick as every other CPU's, and the tick it
     /// was taken on. Two CPUs that read the counter seconds apart in real time

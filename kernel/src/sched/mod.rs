@@ -22,7 +22,7 @@ pub mod task;
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use spin::Mutex;
 use x86_64::VirtAddr;
 use x86_64::instructions::interrupts;
@@ -274,11 +274,14 @@ pub fn with_current<R>(f: impl FnOnce(&mut Task) -> R) -> R {
 ///
 /// It is safe from ordinary kernel code, where the switch saves a stack pointer
 /// into a call frame and returning to it later is a plain `ret`. It is *not* safe
-/// from inside a trap that was taken from ring 3: the saved pointer lands in the
-/// middle of the trap's frame, and the `ret` at the end of the switch would jump
-/// to whatever the stub happened to save there. So a tick or a reschedule request
-/// that arrives while a task is in user code is remembered and acted on at the
-/// next syscall, which is ordinary kernel code.
+/// from inside a trap that was taken from ring 3 while the trap handler itself is
+/// still running (before EOI, with nested state on the stack): switching there
+/// would leave the saved pointer in the middle of the IRQ handler's frame. So a
+/// tick or a reschedule request that arrives while a task is in user code is
+/// remembered in `percpu::resched` and acted on at the trap return path
+/// (`ret_from_user`, in `trap_dispatch` after the IRQ handler has returned and
+/// sent EOI) — or, as a fallback, at the next syscall, which is ordinary kernel
+/// code.
 pub fn may_switch_here() -> bool {
     !percpu::get().in_user_trap
 }
@@ -287,6 +290,40 @@ pub fn may_switch_here() -> bool {
 /// caller has to be in ordinary kernel code — a syscall handler will do.
 pub fn take_deferred_resched() -> bool {
     percpu::get().resched.swap(false, Ordering::AcqRel)
+}
+
+/// How many times a ring-3 task was preempted at the trap return path
+/// (`ret_from_user`) rather than at its next syscall. Read by the autotest to
+/// prove that a task which never makes a syscall can still be preempted.
+pub static PREEMPT_FROM_USER: AtomicU64 = AtomicU64::new(0);
+
+/// Preempt the current ring-3 task from the trap return path.
+///
+/// Called from `trap_dispatch` after the IRQ handler has returned and sent
+/// EOI, with interrupts disabled, when a reschedule was deferred because the
+/// task was in user code (`on_tick` / `on_ipi` set `resched` instead of
+/// calling `schedule()` while `in_user_trap` was set).
+///
+/// This runs `schedule()` on this task's own kernel stack. The trap frame
+/// that `trap_common` built is still intact below the current frame, and the
+/// saved context pointer lands in the ordinary call chain
+/// (`switch_context` → `schedule` → `preempt_from_user` → `trap_dispatch` →
+/// `trap_common`), so when this task is resumed — on any CPU — the return
+/// path leads back through `trap_common`'s `swapgs; iretq` to the exact
+/// user-space instruction that was interrupted. This is what makes
+/// arbitrary-instruction preemption of a task that never makes a syscall
+/// possible.
+///
+/// Cross-CPU migration is safe: `schedule()` loads the next task's CR3,
+/// TSS.rsp0 and per-CPU kernel stack pointer on the *new* CPU before
+/// switching, and `finish_switch()` (which `schedule()` calls on the new
+/// context) reads `percpu::get()` — the new CPU's block — to requeue the task
+/// it switched away from. No per-CPU pointer is cached across the switch.
+/// Interrupts stay disabled throughout; `trap_common` requires IF=0 across
+/// its `swapgs; pop…; iretq` sequence.
+pub fn preempt_from_user() {
+    PREEMPT_FROM_USER.fetch_add(1, Ordering::Relaxed);
+    schedule();
 }
 
 /// Whether a pointer could be a `Task` or a task stack: something the kernel
@@ -986,7 +1023,9 @@ pub fn on_tick() {
         return;
     }
     if !may_switch_here() {
-        // Interrupted in user code: remember it, and let the next syscall switch.
+        // Interrupted in user code: remember it, and let the trap return
+        // path (`ret_from_user` in `trap_dispatch`) switch, with the next
+        // syscall as a fallback.
         pc.resched.store(true, Ordering::Release);
         return;
     }

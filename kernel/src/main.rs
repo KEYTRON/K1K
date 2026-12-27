@@ -285,6 +285,10 @@ extern "C" fn kmain() -> ! {
         }
     }
 
+    // Desk Card #43: a ring-3 task that never makes a syscall must still be
+    // preempted at an arbitrary user-space instruction.
+    test_ring3_preemption();
+
     {
         clock::report();
         // Every CPU records a TSC reading on the same tick. Converted back to
@@ -494,6 +498,144 @@ extern "C" fn kthread_ipc_client(ep_raw: u64) {
         sched::sleep_ms(200);
         ep.send(ipc::Message::new(me, [i, i * 10, 0xC0FFEE, 0]))
             .unwrap();
+    }
+}
+
+/// Kernel entry point for the ring-3 CPU-hog test task. Reads the user entry
+/// from the task struct and drops to ring 3, exactly like a service's
+/// `user_task_entry`.
+extern "C" fn cpu_hog_entry(_: u64) {
+    let entry = sched::with_current(|t| t.user.expect("user task without entry"));
+    let sel = arch::x86_64::gdt::selectors();
+    unsafe {
+        arch::x86_64::context::enter_user(
+            entry.rip,
+            entry.rsp,
+            sel.user_code.0 as u64,
+            sel.user_data.0 as u64,
+        )
+    }
+}
+
+/// Desk Card #43: spawn a ring-3 task that spins in pure user mode with zero
+/// syscalls — it can never yield voluntarily. The only way it leaves the CPU
+/// is the timer interrupt preempting it at an arbitrary instruction via the
+/// `ret_from_user` path.
+///
+/// The machine code:
+/// ```asm
+///   mov rcx, 0x2000000    ; iteration bound
+/// loop:
+///   inc rax               ; 48 FF C0
+///   dec rcx               ; 48 FF C9
+///   jnz loop              ; 75 F8  (back to `inc rax`)
+///   ud2                   ; 0F 0B  — #UD kills the task when the bound is hit
+/// ```
+///
+/// The `ud2` at the end gives the supervisor something to reap: the task
+/// kills itself with a #UD fault after a bounded number of iterations, so the
+/// test cannot leak a runaway ring-3 spinner.
+fn spawn_cpu_hog() -> Option<sched::task::TaskId> {
+    const CODE_VA: u64 = 0x40_0000;
+    const ITERATIONS: u32 = 0x200_0000;
+    // mov rcx, ITERATIONS — 48 C7 C1 <imm32>
+    // inc rax              — 48 FF C0
+    // dec rcx              — 48 FF C9
+    // jnz -8               — 75 F8
+    // ud2                  — 0F 0B
+    let mut code: [u8; 17] = [0; 17];
+    code[0..3].copy_from_slice(&[0x48, 0xC7, 0xC1]);
+    code[3..7].copy_from_slice(&ITERATIONS.to_le_bytes());
+    code[7..10].copy_from_slice(&[0x48, 0xFF, 0xC0]);
+    code[10..13].copy_from_slice(&[0x48, 0xFF, 0xC9]);
+    code[13..15].copy_from_slice(&[0x75, 0xF8]);
+    code[15..17].copy_from_slice(&[0x0F, 0x0B]);
+
+    let id = sched::reserve_task_id();
+    let mut asp = mm::vmm::AddressSpace::new()?;
+    // Code page: read-only + executable (the kernel writes through the HHDM,
+    // so the user mapping does not need to be writable).
+    asp.map_user_range(x86_64::VirtAddr::new(CODE_VA), 1, mm::vmm::Flags::empty())
+        .ok()?;
+    asp.write_user(x86_64::VirtAddr::new(CODE_VA), &code);
+    // User stack: 16 pages, writable, not executable.
+    let stack_pages = 16usize;
+    let stack_bottom = mm::vmm::USER_STACK_TOP - (stack_pages as u64) * 4096;
+    asp.map_user_range(
+        x86_64::VirtAddr::new(stack_bottom),
+        stack_pages,
+        mm::vmm::Flags::WRITABLE | mm::vmm::Flags::NO_EXECUTE,
+    )
+    .ok()?;
+
+    let mut t = sched::task::Task::new_kernel(id, "cpu-hog", cpu_hog_entry, 0);
+    t.addr_space = Some(asp);
+    t.user = Some(sched::UserEntry {
+        rip: CODE_VA,
+        rsp: mm::vmm::USER_STACK_TOP - 16,
+    });
+    sched::publish_task(t, id);
+    Some(id)
+}
+
+/// Desk Card #43 autotest: prove that a ring-3 task which never makes a
+/// syscall is still preempted at an arbitrary user-space instruction (the
+/// `ret_from_user` path in `trap_dispatch`), that other tasks keep scheduling
+/// normally alongside it, and that it is reaped cleanly afterwards.
+fn test_ring3_preemption() {
+    use core::sync::atomic::Ordering;
+    let before = sched::PREEMPT_FROM_USER.load(Ordering::Relaxed);
+    let Some(hog_id) = spawn_cpu_hog() else {
+        klog!("sched", "FAIL: could not spawn the ring-3 cpu-hog task");
+        return;
+    };
+
+    // Wait for the hog to be scheduled and preempted at least once via
+    // `ret_from_user`. The quantum is 10 ticks (10 ms); the hog spins for
+    // far longer than that, so a preemption must happen quickly.
+    let deadline = arch::x86_64::interrupts::uptime_ms() + 5000;
+    let preempts = loop {
+        sched::sleep_ms(20);
+        let n = sched::PREEMPT_FROM_USER
+            .load(Ordering::Relaxed)
+            .saturating_sub(before);
+        if n > 0 || arch::x86_64::interrupts::uptime_ms() > deadline {
+            break n;
+        }
+    };
+
+    if preempts > 0 {
+        klog!(
+            "sched",
+            "ring-3 preemption (ret_from_user): ok ({} preempts)",
+            preempts
+        );
+    } else {
+        klog!(
+            "sched",
+            "FAIL: ring-3 preemption (ret_from_user): cpu-hog task {} was never preempted",
+            hog_id
+        );
+    }
+
+    // The hog bounds its own loop and then executes `ud2`, which kills it
+    // through `on_user_fault` → `exit_current`. Wait for the supervisor to
+    // reap it, proving no task slot or page leaks.
+    let deadline = arch::x86_64::interrupts::uptime_ms() + 15000;
+    loop {
+        sched::sleep_ms(50);
+        if sched::with_task(hog_id, |_| ()).is_none() {
+            klog!("sched", "cpu-hog task {} reaped cleanly", hog_id);
+            break;
+        }
+        if arch::x86_64::interrupts::uptime_ms() > deadline {
+            klog!(
+                "sched",
+                "FAIL: cpu-hog task {} was not reaped after ud2",
+                hog_id
+            );
+            break;
+        }
     }
 }
 

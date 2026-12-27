@@ -86,9 +86,13 @@ const EXCEPTION_NAMES: [&str; 32] = [
 #[unsafe(no_mangle)]
 extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
     let vector = frame.vector as u8;
+    let from_user = frame.from_user();
     // Ring 3 is the low two bits of the code selector. The scheduler needs to
-    // know: see `PerCpu::in_user_trap`.
-    percpu::get().in_user_trap = frame.cs & 3 != 0;
+    // know: see `PerCpu::in_user_trap`. Save the previous value so a nested
+    // trap (an exception inside a handler) restores it rather than clobbering
+    // it unconditionally.
+    let saved_in_user_trap = percpu::get().in_user_trap;
+    percpu::get().in_user_trap = from_user;
     match vector {
         0..=31 => exception(frame),
         idt::IRQ_TIMER => interrupts::on_timer(),
@@ -96,6 +100,35 @@ extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
         apic::SPURIOUS_VECTOR => {}
         _ => super::irq::on_vector(vector),
     }
+    if from_user {
+        // The IRQ handler has returned and sent EOI. If a reschedule was
+        // deferred because this task was in user code (`on_tick` / `on_ipi`
+        // set `resched` instead of calling `schedule()` while `in_user_trap`
+        // was set), act on it now, at the trap return path (`ret_from_user`).
+        // This is a safe point: the trap frame is fully built, EOI is done,
+        // and the return chain through `trap_common`'s `swapgs; iretq`
+        // resumes the exact user-space instruction that was interrupted.
+        while crate::sched::take_deferred_resched() {
+            // `schedule()` refuses to run while `in_user_trap` is set; clear
+            // it for the switch. When this task is resumed — possibly on a
+            // different CPU — the new CPU's flag is already false (that is a
+            // precondition of `schedule()`), and we are about to return to
+            // ring 3, so it stays false. The saved value belongs to the old
+            // CPU and must not be written to the new one.
+            percpu::get().in_user_trap = false;
+            crate::sched::preempt_from_user();
+        }
+        // Returning to ring 3: `in_user_trap` must be false on this CPU.
+        percpu::get().in_user_trap = false;
+    } else {
+        percpu::get().in_user_trap = saved_in_user_trap;
+    }
+    // Interrupts are still disabled here: interrupt gates cleared IF on
+    // entry, and nothing on this path (including `schedule()` /
+    // `finish_switch()` / `switch_context`) executed `sti`. `trap_common`
+    // relies on this — an interrupt firing between its `swapgs` and `iretq`
+    // would run the handler with the user GS base and corrupt it. `iretq`
+    // atomically restores the ring-3 RFLAGS with IF=1.
 }
 
 fn exception(frame: &mut TrapFrame) {
