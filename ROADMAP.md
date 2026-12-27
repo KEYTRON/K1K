@@ -76,9 +76,7 @@ Stages go in order: `[x]` is done, `[ ]` is planned. The current stage is the fi
   visible after a TLB shootdown and the allocator cannot send one with
   interrupts off
 
-- [ ] Preempting ring-3 code at an arbitrary point, rather than at a syscall:
-  resuming a task that was interrupted in user code means unwinding the trap
-  frame (`ret_from_user` in Linux terms) instead of a plain `ret`
+- [x] Preempting ring-3 code at an arbitrary point (`ret_from_user`): `trap_dispatch` acts on deferred reschedules at trap return after EOI with `IF=0` across `swapgs; iretq` (safe across cross-CPU migration), proven by a zero-syscall ring-3 CPU-hog autotest (`sched] ring-3 preemption (ret_from_user): ok`) in both TCG and KVM
 
 ## K1OS on K1K
 - [x] K1OS boots on K1K (boot test in CI on every push)
@@ -107,7 +105,7 @@ Stages go in order: `[x]` is done, `[ ]` is planned. The current stage is the fi
   post-QEMU `mkfs-k1fs verify` in `make test` (design: [docs/K1FS.ru.md](docs/K1FS.ru.md))
 - [x] K1FS slice 8: WARP store layout (`/warp/{store,staging,active,prev}`) and atomic cross-directory package activation/rollback on native K1FS (52+16 `FaultDisk` power-cut checks, ring-3 `k1fscheck` + `mkfs-k1fs verify` persistence) plus dual-volume `/` + `/k1fs` VFS and `rmdir` in `user/libc-sys`/`libc`
 - [ ] WARP's own POSIX needs on K1K: files and directories (a writable file system), `stat`/`rename`/`unlink`, `fork`/`exec` or a spawn call, time, `getenv`
-- [ ] WARP running on K1K itself: `warp install` on the target, not staged from a host (today `/SVC` is staged by `warp --root … --platform k1k-x86_64`)
+- [x] WARP running natively on K1K itself (`user/c/warp` over `/k1fs/warp`): downloads signed `.warp` (`tar.gz`) packages over HTTP via `libc/curl`, verifies detached Ed25519 signature (Monocypher) and SHA-256 (BearSSL, refusing tampered archives), extracts via freestanding RFC 1951/1952 `inflate.h` + ustar `tar`, and performs atomic cross-directory install, upgrade and rollback on native K1FS (`make test` + `mkfs-k1fs verify-warp`)
 - [ ] Optional third-party antivirus: ClamAV (clearly marked as not ours) as a WARP package, and later a `scan` service that `fs`/WARP ask before a binary runs, Defender-style; needs the full libc and sockets
 - [x] `warp-init` step 1 (offline): `tools/warp-disk.sh` generates and Ed25519-signs `/SVC/SVC.IDX` (`SVC.SIG`, `PUBKEY.HEX`); ring-3 service `user/c/warpinit` verifies the signature, refuses a tampered index and re-hashes every `/SVC/*.ELF` (BearSSL SHA-256) at boot without blocking startup, verified in `make test`
 - [ ] `warp-init` step 2 (online): compare `/SVC` against the latest remote signed index (`repos.json`), fetch deltas or full packages in the background, switch activations at next boot and roll back core services (`fs`, `blk`, `net`, `warp-init`) if a trial boot fails

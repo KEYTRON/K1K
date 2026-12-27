@@ -183,6 +183,11 @@ pub fn on_ipi() {
         // Nothing pending: a duplicate, or a request already taken.
         None => {}
     }
+    // Acknowledge the IPI before potentially switching away via `schedule()`,
+    // otherwise the LAPIC ISR bit for IPI_VECTOR would remain set on this CPU
+    // and block subsequent IPIs (including TLB shootdowns) until this task
+    // returns to this exact CPU.
+    apic::eoi();
     // Only where returning is an ordinary `ret`; see `sched::may_switch_here`.
     // Otherwise the request must stay pending for the trap return path
     // (`ret_from_user` in `trap_dispatch`) or the next syscall — so put the
@@ -194,7 +199,6 @@ pub fn on_ipi() {
             pc.resched.store(true, Ordering::Release);
         }
     }
-    apic::eoi();
 }
 
 /// `invlpg` every page of `[start, end)` on this CPU.

@@ -351,7 +351,7 @@ static int expect_version(const char *pkg, const char *want) {
 
 int main(void) {
     char url[URL_CAP];
-    static uint8_t probe[64];
+    static uint8_t probe[1024];
     size_t probe_len = 0;
 
     snprintf(url, sizeof url, "%s/index-v1.json", REPO);

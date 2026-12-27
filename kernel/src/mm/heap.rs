@@ -59,18 +59,10 @@ const HEAP_GROW_MIN: usize = 1024 * 1024;
 const HEAP_GROW_MAX: usize = 16 * 1024 * 1024;
 
 /// The range the supplier has mapped and the other CPUs have not been told
-/// about. The allocator is single-threaded per call, so a pair of plain atomics
-/// is enough to hand the range from the critical section to the code that can
-/// afford to wait for acknowledgements.
-struct PendingFlush {
-    start: AtomicU64,
-    end: AtomicU64,
-}
-
-static HEAP_TO_FLUSH: PendingFlush = PendingFlush {
-    start: AtomicU64::new(0),
-    end: AtomicU64::new(0),
-};
+/// about. Guarded by a leaf spinlock (always taken with interrupts off and
+/// never allocating) so `(start, end)` can never tear across CPUs and
+/// consecutive growths while interrupts are off merge into one range.
+static HEAP_TO_FLUSH: Mutex<(u64, u64)> = Mutex::new((0, 0));
 
 /// Whether the window may be mapped at all.
 ///
@@ -134,8 +126,15 @@ impl Supply for FrameSupply {
         // acknowledged by an interrupt handler, and interrupts are off. Only the
         // new pages need flushing — the ones before them were announced when
         // they were mapped.
-        HEAP_TO_FLUSH.end.store(self.top as u64, Ordering::Release);
-        HEAP_TO_FLUSH.start.store(base as u64, Ordering::Release);
+        {
+            let mut pending = HEAP_TO_FLUSH.lock();
+            if pending.1 == 0 {
+                *pending = (base as u64, self.top as u64);
+            } else {
+                pending.0 = pending.0.min(base as u64);
+                pending.1 = pending.1.max(self.top as u64);
+            }
+        }
         Some(Region { base, len: bytes })
     }
 }
@@ -163,9 +162,13 @@ impl KernelHeap {
         if !interrupts::are_enabled() {
             return;
         }
-        let start = HEAP_TO_FLUSH.start.swap(0, Ordering::AcqRel);
-        let end = HEAP_TO_FLUSH.end.swap(0, Ordering::AcqRel);
-        if end != 0 {
+        let (start, end) = interrupts::without_interrupts(|| {
+            let mut pending = HEAP_TO_FLUSH.lock();
+            let range = *pending;
+            *pending = (0, 0);
+            range
+        });
+        if start != 0 && end > start {
             vmm::flush_shared_range(VirtAddr::new(start), VirtAddr::new(end));
         }
     }

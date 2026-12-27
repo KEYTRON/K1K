@@ -85,7 +85,7 @@ CFLAGS_K1K = -O2 -Wall -Wextra -ffreestanding -fno-builtin -fno-tree-loop-distri
              -nostdinc -isystem libc/include -isystem $(shell $(CC_K1K) -print-file-name=include)
 LIBC_OBJ   = $(patsubst libc/src/%.c,$(BUILD)/libc/%.o,$(wildcard libc/src/*.c))
 LIBC_SYS   = $(USER_BIN)/libk1kc_sys.a
-C_PROGRAMS = chello netget warpcheck warpinit
+C_PROGRAMS = chello netget warpcheck warpinit warp
 
 # WARP's Ed25519 verifier is deliberately linked only into the services that
 # verify signatures (warpcheck, warpinit). The implementation is consumed from
@@ -118,6 +118,10 @@ $(BUILD)/c/warpcheck: $(WARP_CRYPTO)
 $(BUILD)/c/warpinit: CFLAGS_EXTRA = -I$(WARP_VENDOR)
 $(BUILD)/c/warpinit: EXTRA_OBJ = $(WARP_CRYPTO)
 $(BUILD)/c/warpinit: $(WARP_CRYPTO)
+
+$(BUILD)/c/warp: CFLAGS_EXTRA = -I$(WARP_VENDOR)
+$(BUILD)/c/warp: EXTRA_OBJ = $(WARP_CRYPTO)
+$(BUILD)/c/warp: $(WARP_CRYPTO)
 
 $(BUILD)/warp/monocypher.o: $(WARP_VENDOR)/monocypher.c $(WARP_VENDOR)/monocypher.h
 	@mkdir -p $(dir $@)
@@ -179,6 +183,7 @@ DISK_SERVICES = \
 	netget:NETGET.ELF:console,net \
 	warpcheck:WARPCHK.ELF:console,net \
 	warpinit:WARPINIT.ELF:fs,console \
+	warp:WARP.ELF:?k1fs,net,console \
 	fatwrite:FATWRITE.ELF:fs,console \
 	k1fscheck:K1FSCHK.ELF:k1fs,console
 
@@ -289,6 +294,10 @@ test: test-iso $(DISK) $(K1FS_DISK) test-fat test-k1fs
 		&& grep -q 'warp-init: signed /SVC/SVC.IDX: ok' $(BUILD)/serial.log \
 		&& grep -q 'warp-init: tampered index: refused' $(BUILD)/serial.log \
 		&& grep -qE 'warp-init: verified [0-9]+/[0-9]+ services \(0 mismatches\)' $(BUILD)/serial.log \
+		&& grep -q 'warp: install k1k-pkg@1.0.0 on K1FS: ok' $(BUILD)/serial.log \
+		&& grep -q 'warp: tampered archive: refused' $(BUILD)/serial.log \
+		&& grep -q 'warp: upgrade k1k-pkg@2.0.0 on K1FS: ok' $(BUILD)/serial.log \
+		&& grep -q 'warp: rollback/reactivate k1k-pkg: ok' $(BUILD)/serial.log \
 		&& grep -q 'fatwrite: root create/read: ok' $(BUILD)/serial.log \
 		&& grep -q 'fatwrite: mkdir/replace/rename/unlink: ok' $(BUILD)/serial.log \
 		&& grep -q 'chello: writes: ok' $(BUILD)/serial.log \
@@ -302,7 +311,8 @@ test: test-iso $(DISK) $(K1FS_DISK) test-fat test-k1fs
 		&& grep -q 'hello\] /SVC holds' $(BUILD)/serial.log \
 		&& grep -q 'hello\] /README.TXT:' $(BUILD)/serial.log \
 		&& $(FAT_TEST) $(DISK) verify-write \
-		&& $(MKFS_K1FS) verify $(K1FS_DISK)
+		&& $(MKFS_K1FS) verify $(K1FS_DISK) \
+		&& $(MKFS_K1FS) verify-warp $(K1FS_DISK)
 
 # The shell, typed to through the emulated keyboard: kbd (ring 3) decodes the
 # keys and sends them to sh, which answers on the console. Needs socat.

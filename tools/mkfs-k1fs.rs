@@ -191,7 +191,8 @@ fn main() {
             fs.read_file(&mut disk, &active, 0, &mut abuf)
                 .expect("read activation record");
             assert!(
-                abuf.windows(14).any(|w| w == b"k1k-pkg-2.0.0"),
+                abuf.windows(b"k1k-pkg-2.0.0".len())
+                    .any(|w| w == b"k1k-pkg-2.0.0"),
                 "active record must reference k1k-pkg-2.0.0"
             );
 
