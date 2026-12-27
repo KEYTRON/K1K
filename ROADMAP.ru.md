@@ -79,7 +79,8 @@
 ## K1OS на K1K
 - [x] K1OS загружается на K1K (boot-тест в CI на каждый push)
 - [x] Доставка бинарников сервисов в `/SVC` пакетами WARP: каждый сервис — пакет платформы `k1k-x86_64`, а `make disk` собирает `/SVC` и `MANIFEST.TXT` через `warp --root … --platform k1k-x86_64 install` (WARP 0.4.12; сам WARP на K1K пока не запускается, нужна libc)
-- [x] Терминал и shell поверх K1K: `kbd` шлёт клавиши в `sh`, тот отвечает через капабилити `Console` (`console_write`); команды `help echo ls cat uptime mem ver`, проверка вводом через QEMU (`make test-shell`). Запуск программ из него ждёт модель процессов и библиотеку C
+- [x] Серверный терминал и shell `sh` v2 поверх K1K: `kbd` шлёт клавиши в `sh`, тот отвечает через `Console` (`console_write`); опциональные капабилити в манифесте (`?k1fs`), виртуальное пространство путей `/` (FAT16) + `/k1fs` (K1FS), UTF-8 `ls` (`LIST2`), `cd pwd cat write touch mkdir rm rmdir mv cp stat date uname clear uptime mem ver help`; проверяется вводом через QEMU (`make test-shell`). Запуск программ из него ждёт модель процессов и полноценную libc
+- [x] Часы реального времени (CMOS RTC → `SYS_CLOCK_REALTIME`, `libc time()`, `date` в shell) и аппаратная энтропия (`RDRAND` с CPUID-проверкой и SplitMix64 fallback → `SYS_GETRANDOM`, `k1kc_entropy`), проверяется в `make test` (`chello: rtc/rng: ok`)
 - [x] Первая библиотека C для K1K (`libc/`): string/stdlib/stdio/ctype/errno/assert/time поверх небольшого слоя сисколлов на Rust (`user/libc-sys`); обычные программы на C собираются под `k1k-x86_64` и работают в ring 3 как сервисы (`user/c/chello`, доставляется WARP-пакетом; `make libc`, `make test-libc`)
 - [ ] Полноценная libc (кандидат — musl): файловые дескрипторы POSIX, `getenv`, `time`, `malloc` на настоящих страницах, сокеты, когда появится сетевой стек
 - [x] Сетевой драйвер: `net`, сервис virtio-net в ring 3 (современный virtio через PCI capabilities, новый сисколл `dev_config`); находит шлюз по ARP и пингует его в `make test`
@@ -119,7 +120,8 @@
   ML-KEM recovery slots. Без hidden volumes, extraction/backdoor API и
   механизмов обхода разблокировки; включать лишь после независимого
   crypto-review
-- [ ] Сетевой стек целиком: IP/UDP/TCP сервисом с сокетами через IPC, DHCP и DNS
+- [x] Серверная сеть `net` v2: неблокирующий реактор, пул TCP-сокетов (`MAX_SOCKS=8`), пассивное открытие TCP (`LISTEN`/`ACCEPT`/`SOCK_SEND`/`SOCK_RECV`/`SOCK_CLOSE` в `netproto`) параллельно с исходящими клиентами (`netget`, `warpcheck`); ring-3 HTTP-сервер `k1srv` на `:8080` (`/status`, `/k1fs`), проверяемый с хоста через QEMU `hostfwd` (`k1srv-probe.sh`) в `make test`
+- [ ] Сетевой стек целиком: UDP-сокеты по IPC, таблица маршрутов, фрагментация IPv4 и прерывания MSI-X в `net`
 - [x] TLS на K1K: BearSSL (в `third_party/bearssl`, MIT) собирается без ОС поверх нашей libc; `netget` в `make test` скачивает файл по HTTP и по HTTPS (TLS 1.2, ECDHE-ECDSA-AES256-GCM) с хоста, закрепляя открытый ключ сервера
 - [x] Та часть libcurl, которой пользуется WARP, нативно (`libc/curl`, заголовок `curl/curl.h`): easy-интерфейс с URL, колбэками записи и прогресса, заголовками, POST, HEAD, редиректами, таймаутами, HTTP и HTTPS поверх `net` и BearSSL, плюс `RESOLVE` (DNS по IPC) в `netproto`; `make test` проверяет GET, HTTPS, HEAD, 404 с `FAILONERROR`, редирект и колбэк прогресса. Это не сам libcurl: ему нужна почти вся POSIX
 - [ ] Что WARP требует от POSIX на K1K: файлы и каталоги (файловая система с записью), `stat`/`rename`/`unlink`, `fork`/`exec` или вызов запуска, время, `getenv`
@@ -141,7 +143,7 @@
 - [ ] `uptime_ns()` слишком грубый, чтобы измерить время сетевого обмена (ping показал «0 us»); нужны часы точнее для сервисов
 - [ ] `net` не принимает прерываний: очереди virtio опрашиваются раз в миллисекунду; привязать вектор MSI-X устройства к эндпоинту сервиса
 - [ ] У `net` нет таблицы маршрутов (всё идёт через шлюз), нет фрагментации IPv4 и поддержки legacy (transitional) virtio-net
-- [ ] `net` обслуживает одного клиента и одно TCP-соединение, без слушающих сокетов и без UDP-сокетов по IPC
+- [x] `net` обслуживает до 8 одновременных TCP-сокетов, включая слушающие (`LISTEN`/`ACCEPT`), параллельно с исходящими клиентами; остались UDP-сокеты по IPC
 - [ ] DNS в `make test` только пишется в лог (в CI может не быть внешнего резолвера); локальный резолвер на стороне хоста позволил бы требовать его в тесте
 - [ ] `make test-kvm` не гоняется в CI после изменений шелла, libc и сети
 - [ ] WARP 0.4.12 опубликован только для x86_64: сборки aarch64 (OrbStack на маке), Termux (android_aarch64) и macOS остались 0.4.9
@@ -152,7 +154,7 @@
   `info/lfs/objects/<sha256>` (sha256 совпадает с oid). Варианты — в ROADMAP
   WARP; зеркало GitLab проверено и работает
 - [ ] Незакоммиченные правки `ci/runner/*` в K1OS относятся к раннеру другого проекта и ждут решения владельца
-- [ ] У TLS нет источника энтропии: `k1kc_entropy` берёт зерно из часов и TSC, это не стойкая случайность; драйвер virtio-rng (или RDRAND, где есть) и сервис `rng`
+- [x] `k1kc_entropy` переведена на ядерный сисколл `SYS_GETRANDOM` (аппаратный `RDRAND` при поддержке CPU с явным SplitMix64 fallback; `virtio-rng` остаётся опциональным улучшением)
 - [ ] TLS пока не проверяет цепочку сертификатов: на K1K нет часов реального времени и хранилища доверенных корней, поэтому `netget` закрепляет ключ сервера; нужны часы (RTC или NTP через `net`) и пакет WARP с корневыми сертификатами
 - [x] `net` держит таблицу клиентов (свои буфер и reply-эндпоинт на задачу) и
   очередь ожидающих `CONNECT`, так что несколько C-программ (`netget`,

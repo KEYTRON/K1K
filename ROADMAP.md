@@ -83,14 +83,16 @@ Stages go in order: `[x]` is done, `[ ]` is planned. The current stage is the fi
 ## K1OS on K1K
 - [x] K1OS boots on K1K (boot test in CI on every push)
 - [x] Service binaries delivered to `/SVC` as WARP packages: every service is a package for the platform `k1k-x86_64`, and `make disk` stages `/SVC` and `MANIFEST.TXT` with `warp --root … --platform k1k-x86_64 install` (WARP 0.4.12; WARP itself does not run on K1K yet, it needs a C library)
-- [x] A terminal and shell on top of K1K: `kbd` sends keys to `sh`, which answers through a `Console` capability (`console_write`); built-ins `help echo ls cat uptime mem ver`, tested by typing through QEMU (`make test-shell`). Starting programs from it waits for a process model and a C library
+- [x] Server terminal and shell `sh` v2 on K1K: `kbd` sends keys to `sh`, which answers through `Console` (`console_write`); optional manifest capabilities (`?k1fs`), dual-volume VFS `/` (FAT16) + `/k1fs` (K1FS), UTF-8 `ls` (`LIST2`), `cd pwd cat write touch mkdir rm rmdir mv cp stat date uname clear uptime mem ver help`; tested by typing through QEMU (`make test-shell`). Starting arbitrary programs from it waits for a process model and fuller libc
+- [x] Wall-clock time (CMOS RTC → `SYS_CLOCK_REALTIME`, `libc time()`, `date` in `sh`) and hardware entropy (`RDRAND` with CPUID check and SplitMix64 fallback → `SYS_GETRANDOM`, `k1kc_entropy`), verified in `make test` (`chello: rtc/rng: ok`)
 - [x] A first C library for K1K (`libc/`): string/stdlib/stdio/ctype/errno/assert/time over a small Rust syscall layer (`user/libc-sys`), so ordinary C programs build for `k1k-x86_64` and run in ring 3 as services (`user/c/chello`, shipped as a WARP package; `make libc`, `make test-libc`)
 - [ ] A fuller libc (musl is the candidate): POSIX file descriptors, `getenv`, `time`, `malloc` on real pages, sockets once there is a network stack
 - [x] A network driver: `net`, a virtio-net service in ring 3 (modern virtio over PCI capabilities, new syscall `dev_config`); resolves the gateway with ARP and pings it in `make test`
 - [x] DHCP client in `net`: leases the address, router and DNS server (checked in `make test`)
 - [x] `net` is a small stack of its own (Ethernet, ARP, IPv4, ICMP echo, UDP with checksums) and a DNS stub resolver; it stays up and answers ARP and ping. DNS is logged but not required by `make test` (CI may have no upstream resolver)
 - [x] TCP client in `net` (one connection, in-order receive, retransmitting send) and a socket-like IPC protocol (`netproto`); the `nettest` service fetches a file over HTTP from the host in `make test`; non-blocking `recv` (syscall 5, `nonblock`)
-- [ ] A network stack proper: IP/UDP/TCP as a service with sockets over IPC, DHCP and DNS
+- [x] Server networking `net` v2: non-blocking event reactor, multi-socket TCP pool (`MAX_SOCKS=8`), passive TCP open (`LISTEN`/`ACCEPT`/`SOCK_SEND`/`SOCK_RECV`/`SOCK_CLOSE` in `netproto`) concurrent with outbound clients (`netget`, `warpcheck`); ring-3 HTTP server `k1srv` on `:8080` (`/status`, `/k1fs`) verified from the host via QEMU `hostfwd` (`k1srv-probe.sh`) in `make test`
+- [ ] A network stack proper: UDP sockets over IPC, routing table, IPv4 fragmentation and MSI-X interrupts in `net`
 - [x] TLS on K1K: BearSSL (vendored in `third_party/bearssl`, MIT) built freestanding against the C library; `netget` fetches a file over HTTP and over HTTPS (TLS 1.2, ECDHE-ECDSA-AES256-GCM) from the host in `make test`, pinning the server's public key
 - [x] The part of libcurl that WARP uses, natively (`libc/curl`, header `curl/curl.h`): easy interface with URL, write/progress callbacks, headers, POST, HEAD, redirects, timeouts, HTTP and HTTPS over `net` and BearSSL, and `RESOLVE` (DNS by IPC) in `netproto`; `make test` runs GET, HTTPS, HEAD, a 404 with `FAILONERROR`, a redirect and a progress callback. It is not libcurl itself: that would need most of POSIX
 - [x] Writable compatibility volume, first safe slice: FAT16 creates a new root-level 8.3 file over `fs → blk → NVMe` IPC; the FAT chain and payload are written before the directory entry publishes, and `make test` remounts the image after QEMU to check the write. Not a general POSIX API and not a WARP store
@@ -139,13 +141,13 @@ Rough edges noticed along the way; none blocks the current work, all are worth c
 - [ ] `uptime_ns()` is too coarse to time a network round trip (a ping measured "0 us"); a finer clock for services
 - [ ] `net` takes no interrupts: virtio queues are polled every millisecond; bind the device's MSI-X vector to the service endpoint
 - [ ] `net` has no routing table (everything goes through the gateway), no IPv4 fragmentation and no legacy (transitional) virtio-net support
-- [ ] `net` serves one client and one TCP connection at a time, with no listening sockets and no UDP sockets over IPC
+- [x] `net` serves up to 8 concurrent TCP sockets including listening sockets (`LISTEN`/`ACCEPT`) alongside outbound clients; UDP sockets over IPC remain
 - [ ] DNS is only logged by `make test` (CI may have no upstream resolver); a local resolver on the host side would let the test require it
 - [ ] `make test-kvm` is not run in CI after the shell, libc and network changes
 - [ ] WARP 0.4.12 is published for x86_64 only: aarch64 (OrbStack on the Mac), Termux (android_aarch64) and macOS builds are still 0.4.9
 - [ ] The GitVerse raw index link of the `k1os` WARP repository has not been checked with the client
 - [ ] Uncommitted `ci/runner/*` changes in K1OS belong to another project's runner and wait for the owner's decision
-- [ ] TLS has no entropy source: `k1kc_entropy` seeds from the clock and the TSC, which is not secure randomness; a virtio-rng driver (or RDRAND where present) for a `rng` service
+- [x] `k1kc_entropy` uses kernel `SYS_GETRANDOM` (hardware `RDRAND` when advertised by CPUID with explicit SplitMix64 fallback; `virtio-rng` remains an optional future addition)
 - [ ] TLS cannot validate a certificate chain yet: K1K has no wall clock and no trust store, so `netget` pins the server key; a clock (RTC or NTP over `net`) and the CA bundle as a WARP package
 - [x] `net` keeps per-client buffers and reply endpoints plus a pending `CONNECT`
   queue so concurrent C programs (`netget`, `warpcheck`) serialize cleanly
