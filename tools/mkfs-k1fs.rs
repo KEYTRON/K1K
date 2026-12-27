@@ -161,6 +161,42 @@ fn main() {
                 fs.free_count()
             );
         }
+        "verify-warp" => {
+            // The native WARP client (user/c/warp) must have left a real
+            // extracted 2.0.0 package in the store plus its activation record.
+            let fs = K1fs::mount(&mut disk, blocks).expect("k1fs mount");
+            let manifest = fs
+                .lookup(&mut disk, "/warp/store/k1k-pkg-2.0.0/manifest.json")
+                .expect("/warp/store/k1k-pkg-2.0.0/manifest.json must exist");
+            let mut mbuf = vec![0u8; manifest.size as usize];
+            fs.read_file(&mut disk, &manifest, 0, &mut mbuf)
+                .expect("read store manifest");
+            assert!(
+                mbuf.windows(5).any(|w| w == b"2.0.0"),
+                "manifest must name version 2.0.0"
+            );
+
+            let hello = fs
+                .lookup(&mut disk, "/warp/store/k1k-pkg-2.0.0/files/hello.txt")
+                .expect("/warp/store/k1k-pkg-2.0.0/files/hello.txt must exist");
+            let mut hbuf = vec![0u8; hello.size as usize];
+            fs.read_file(&mut disk, &hello, 0, &mut hbuf)
+                .expect("read extracted payload");
+            assert_eq!(hbuf, b"hello from k1k-pkg 2.0.0\n");
+
+            let active = fs
+                .lookup(&mut disk, "/warp/active/k1k-pkg")
+                .expect("/warp/active/k1k-pkg must exist");
+            let mut abuf = vec![0u8; active.size as usize];
+            fs.read_file(&mut disk, &active, 0, &mut abuf)
+                .expect("read activation record");
+            assert!(
+                abuf.windows(14).any(|w| w == b"k1k-pkg-2.0.0"),
+                "active record must reference k1k-pkg-2.0.0"
+            );
+
+            println!("mkfs-k1fs: verify-warp: ok");
+        }
         other => panic!("unknown command: {other}"),
     }
 }

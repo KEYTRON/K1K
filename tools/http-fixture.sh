@@ -12,9 +12,130 @@ start)
     echo K1K-NET-OK > "$dir/httpd/k1k-net.txt"
     # RFC 8032 section 7.1 fixture key; it is never a release credential.
     printf '%s' '{"k1k-demo":{"builds":{"k1k-x86_64":{"version":"0.1"}}}}' > "$dir/httpd/warp-index.json"
-    printf '%s\n' 'i03jou7Hf06WSC1bKILZBDCU6ahEJneu5oR453BU6dxMRytG/P/XyZaadiydPKR7zzzF/f9yMVJZ2mihIt9hDQ==' > "$dir/httpd/warp-index.json.sig"
+    printf '%s
+' 'i03jou7Hf06WSC1bKILZBDCU6ahEJneu5oR453BU6dxMRytG/P/XyZaadiydPKR7zzzF/f9yMVJZ2mihIt9hDQ==' > "$dir/httpd/warp-index.json.sig"
     mkdir -p "$dir/httpd/sub"
     echo K1K-REDIR-OK > "$dir/httpd/sub/index.html"
+    # A real signed two-version WARP repository for the native warp client:
+    # two genuine .warp (tar.gz) archives, a tampered copy whose digest does
+    # not match the signed index, and three Ed25519-signed indexes.
+    python3 - "$dir/httpd/warp-repo" <<'PYEOF'
+import base64, hashlib, io, json, os, sys, tarfile
+
+out = sys.argv[1]
+os.makedirs(out, exist_ok=True)
+BASE = "http://10.0.2.2:18791/warp-repo"
+
+# --- RFC 8032 Ed25519 signing (pure python, no external dependency) ---
+p = 2**255 - 19
+q = 2**252 + 27742317777372353535851937790883648493
+d = (-121665 * pow(121666, p - 2, p)) % p
+I = pow(2, (p - 1) // 4, p)
+
+def xrecover(y):
+    xx = (y * y - 1) * pow(d * y * y + 1, p - 2, p) % p
+    x = pow(xx, (p + 3) // 8, p)
+    if (x * x - xx) % p != 0:
+        x = (x * I) % p
+    return p - x if x % 2 else x
+
+By = 46316835694926478169428394003475163141307993866256225615783033603165251855960
+Bx = 15112221349535400772501151409588531511454012693041857206046113283949847762202
+B = (Bx % p, By % p, 1, Bx * By % p)
+
+def add(P, Q):
+    x1, y1, z1, t1 = P
+    x2, y2, z2, t2 = Q
+    a = (y1 - x1) * (y2 - x2) % p
+    b = (y1 + x1) * (y2 + x2) % p
+    c = t1 * 2 * d * t2 % p
+    dd = z1 * 2 * z2 % p
+    return ((b - a) * (dd - c) % p, (dd + c) * (b + a) % p,
+            (dd - c) * (dd + c) % p, (b - a) * (b + a) % p)
+
+def mul(P, e):
+    if e == 0:
+        return (0, 1, 1, 0)
+    Q = mul(P, e // 2)
+    Q = add(Q, Q)
+    return add(Q, P) if e & 1 else Q
+
+def encode(P):
+    x, y, z, t = P
+    zi = pow(z, p - 2, p)
+    x, y = x * zi % p, y * zi % p
+    bits = [(y >> i) & 1 for i in range(255)] + [x & 1]
+    return bytes(sum(bits[i * 8 + j] << j for j in range(8)) for i in range(32))
+
+SEED = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+
+def expand(seed):
+    h = hashlib.sha512(seed).digest()
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    return a, h[32:]
+
+def sign(seed, msg):
+    a, prefix = expand(seed)
+    A = encode(mul(B, a))
+    r = int.from_bytes(hashlib.sha512(prefix + msg).digest(), "little") % q
+    R = encode(mul(B, r))
+    k = int.from_bytes(hashlib.sha512(R + A + msg).digest(), "little") % q
+    S = (r + k * a) % q
+    return R + S.to_bytes(32, "little")
+
+pub = encode(mul(B, expand(SEED)[0])).hex()
+assert pub == "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c", pub
+
+def write_warp(name, manifest, hello):
+    path = os.path.join(out, name)
+    with tarfile.open(path, "w:gz") as tar:
+        m = json.dumps(manifest, separators=(",", ":")).encode()
+        ti = tarfile.TarInfo("manifest.json"); ti.size = len(m)
+        tar.addfile(ti, io.BytesIO(m))
+        ti = tarfile.TarInfo("files/hello.txt"); ti.size = len(hello)
+        tar.addfile(ti, io.BytesIO(hello))
+    return path
+
+def digest(path):
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+def write_index(name, version, archive, sha, size):
+    doc = {"packages": {"k1k-pkg": {"name": "k1k-pkg", "builds": {
+        "k1k-x86_64": {"version": version, "sha256": sha, "size": size,
+                       "url": "%s/%s" % (BASE, archive)}}}}}
+    raw = json.dumps(doc, separators=(",", ":")).encode()
+    with open(os.path.join(out, name), "wb") as f:
+        f.write(raw)
+    with open(os.path.join(out, name + ".sig"), "wb") as f:
+        f.write(base64.b64encode(sign(SEED, raw)) + b"\n")
+    return raw
+
+v1 = write_warp("k1k-pkg-1.0.0-k1k_x86_64.warp",
+                {"name": "k1k-pkg", "version": "1.0.0",
+                 "description": "K1K native WARP test package"},
+                b"hello from k1k-pkg 1.0.0\n")
+v2 = write_warp("k1k-pkg-2.0.0-k1k_x86_64.warp",
+                {"name": "k1k-pkg", "version": "2.0.0",
+                 "description": "K1K native WARP test package v2"},
+                b"hello from k1k-pkg 2.0.0\n")
+
+# Tampered copy of 2.0.0: one flipped byte, advertised with 2.0.0's digest.
+bad = os.path.join(out, "k1k-pkg-bad.warp")
+data = bytearray(open(v2, "rb").read())
+data[len(data) // 2] ^= 0xff
+open(bad, "wb").write(bytes(data))
+
+write_index("index-v1.json", "1.0.0", os.path.basename(v1), digest(v1),
+            os.path.getsize(v1))
+write_index("index-v2.json", "2.0.0", os.path.basename(v2), digest(v2),
+            os.path.getsize(v2))
+write_index("index-bad.json", "2.0.0", "k1k-pkg-bad.warp", digest(v2),
+            os.path.getsize(v2))
+print("warp-repo staged in", out)
+PYEOF
     python3 "$(dirname "$0")/fixture-server.py" "$dir/httpd" > "$dir/httpd.log" 2>&1 &
     echo $! > "$dir/httpd.pid"
     # Wait until it listens.
