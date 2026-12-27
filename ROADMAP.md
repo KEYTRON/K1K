@@ -81,7 +81,7 @@ Stages go in order: `[x]` is done, `[ ]` is planned. The current stage is the fi
 ## K1OS on K1K
 - [x] K1OS boots on K1K (boot test in CI on every push)
 - [x] Service binaries delivered to `/SVC` as WARP packages: every service is a package for the platform `k1k-x86_64`, and `make disk` stages `/SVC` and `MANIFEST.TXT` with `warp --root … --platform k1k-x86_64 install` (WARP 0.4.12; WARP itself does not run on K1K yet, it needs a C library)
-- [x] Server terminal and shell `sh` v2 on K1K: `kbd` sends keys to `sh`, which answers through `Console` (`console_write`); optional manifest capabilities (`?k1fs`), dual-volume VFS `/` (FAT16) + `/k1fs` (K1FS), UTF-8 `ls` (`LIST2`), `cd pwd cat write touch mkdir rm rmdir mv cp stat date uname clear uptime mem ver help`; tested by typing through QEMU (`make test-shell`). Starting arbitrary programs from it waits for a process model and fuller libc
+- [x] Server terminal and shell `sh` v3 on K1K: `kbd` sends keys to `sh`, which answers through `Console` (`console_write`); optional manifest capabilities (`?k1fs`, `?net`), dual-volume VFS `/` (FAT16) + `/k1fs` (K1FS), UTF-8 `ls` (`LIST2`), `SYS_TASK_LIST` (`ps`, `free`), `warp` package/pending status, `resolve`, `head`, `wc`, `cd pwd cat write touch mkdir rm rmdir mv cp stat date uname clear uptime mem ver help`; tested by typing through QEMU (`make test-shell`)
 - [x] Wall-clock time (CMOS RTC → `SYS_CLOCK_REALTIME`, `libc time()`, `date` in `sh`) and hardware entropy (`RDRAND` with CPUID check and SplitMix64 fallback → `SYS_GETRANDOM`, `k1kc_entropy`), verified in `make test` (`chello: rtc/rng: ok`)
 - [x] A first C library for K1K (`libc/`): string/stdlib/stdio/ctype/errno/assert/time over a small Rust syscall layer (`user/libc-sys`), so ordinary C programs build for `k1k-x86_64` and run in ring 3 as services (`user/c/chello`, shipped as a WARP package; `make libc`, `make test-libc`)
 - [x] POSIX layer in `libc/` (`open`/`read`/`write`/`lseek`/`close`/`stat`/`fstat` routed across `/` FAT16 and `/k1fs` K1FS, `getenv`/`setenv`/`unsetenv`, `clock_gettime`/`gettimeofday`, `rmdir`), verified by `chello: posix/env/clock: ok` and host unit tests (`make test-libc`)
@@ -108,7 +108,7 @@ Stages go in order: `[x]` is done, `[ ]` is planned. The current stage is the fi
 - [x] WARP running natively on K1K itself (`user/c/warp` over `/k1fs/warp`): downloads signed `.warp` (`tar.gz`) packages over HTTP via `libc/curl`, verifies detached Ed25519 signature (Monocypher) and SHA-256 (BearSSL, refusing tampered archives), extracts via freestanding RFC 1951/1952 `inflate.h` + ustar `tar`, and performs atomic cross-directory install, upgrade and rollback on native K1FS (`make test` + `mkfs-k1fs verify-warp`)
 - [ ] Optional third-party antivirus: ClamAV (clearly marked as not ours) as a WARP package, and later a `scan` service that `fs`/WARP ask before a binary runs, Defender-style; needs the full libc and sockets
 - [x] `warp-init` step 1 (offline): `tools/warp-disk.sh` generates and Ed25519-signs `/SVC/SVC.IDX` (`SVC.SIG`, `PUBKEY.HEX`); ring-3 service `user/c/warpinit` verifies the signature, refuses a tampered index and re-hashes every `/SVC/*.ELF` (BearSSL SHA-256) at boot without blocking startup, verified in `make test`
-- [ ] `warp-init` step 2 (online): compare `/SVC` against the latest remote signed index (`repos.json`), fetch deltas or full packages in the background, switch activations at next boot and roll back core services (`fs`, `blk`, `net`, `warp-init`) if a trial boot fails
+- [x] `warp-init` step 2 (online): compares `/SVC` against remote signed `svc-index.json` (`Ed25519` + monotonic `index_version` / RFC3339 `expires` rollback protection, refusing older indexes), downloads & SHA-256-verifies updates into `/k1fs/warp/pending/` for next-boot activation with a persisted `boot-trial.txt` rollback guard for core services (`fs`, `blk`, `net`, `warpinit`), degrades gracefully offline (`make test` + `warpinit-test`)
 - [ ] NVIDIA GPU driver as a ring-3 service on top of the GSP firmware (after the nova driver in Linux), delivered by WARP
 
 ## Scale
@@ -138,11 +138,11 @@ K1K runs only on x86_64 today: all platform code (GDT/IDT, APIC, ACPI) is writte
 
 ## Small known issues
 Rough edges noticed along the way; none blocks the current work, all are worth closing.
-- [ ] `uptime_ns()` is too coarse to time a network round trip (a ping measured "0 us"); a finer clock for services
+- [x] `uptime_ns()` and microsecond ping RTT: `net` spin-yields for ICMP replies and reports `ping 10.0.2.2: reply, <N> bytes, <M> us` over `SYS_TIME` (`clock::now_ns()`), required in `make test`
 - [x] `net` drives virtio-net with MSI-X interrupts (`dev_irq` + `Notify`, polling kept only as fallback)
 - [x] `net` has a longest-prefix-match IPv4 routing table and bounded IPv4 fragment reassembly (legacy transitional virtio-net stays unsupported by design)
 - [x] `net` serves up to 8 concurrent TCP sockets (`LISTEN`/`ACCEPT`) and up to 8 concurrent UDP sockets (`UDP_BIND`/`SENDTO`/`RECVFROM`/`CLOSE`) over IPC alongside outbound clients
-- [ ] DNS is only logged by `make test` (CI may have no upstream resolver); a local resolver on the host side would let the test require it
+- [x] Local host-side UDP DNS responder (`tools/fixture-server.py` on `:18793`, serving `k1k.test` / `fixture.k1k.test` → `10.0.2.2`) wired into `net` boot and `netproto::RESOLVE`; `net] dns: k1k.test is 10.0.2.2` is now required by `make test` without needing upstream DNS
 - [ ] `make test-kvm` is not run in CI after the shell, libc and network changes
 - [ ] WARP 0.4.12 is published for x86_64 only: aarch64 (OrbStack on the Mac), Termux (android_aarch64) and macOS builds are still 0.4.9
 - [ ] The GitVerse raw index link of the `k1os` WARP repository has not been checked with the client

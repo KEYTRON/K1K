@@ -166,6 +166,11 @@ test-libc:
 	$(BUILD)/libc/format-test
 	cc -O1 -Wall -idirafter libc/include -o $(BUILD)/libc/posix-curl-test libc/tests/posix-curl-test.c libc/src/env.c libc/src/chunked.c
 	$(BUILD)/libc/posix-curl-test
+	cc -O1 -Wall -Iuser/c/warp -o $(BUILD)/libc/warp-inflate-test libc/tests/warp-inflate-test.c
+	python3 -c 'import io, tarfile; t=tarfile.open("$(BUILD)/libc/test.tar.gz","w:gz"); [ (ti:=tarfile.TarInfo(n), setattr(ti,"size",len(d)), t.addfile(ti, io.BytesIO(d))) for n,d in [("manifest.json",b"{}"),("files/hello.txt",b"k1k-inflate-ok\n")] ]; t.close()'
+	$(BUILD)/libc/warp-inflate-test $(BUILD)/libc/test.tar.gz "k1k-inflate-ok"
+	cc -O1 -Wall -Wextra -idirafter libc/include -Iuser/c/warpinit -o $(BUILD)/libc/warpinit-test libc/tests/warpinit-test.c
+	$(BUILD)/libc/warpinit-test
 
 # FAT disk image: /SVC holds the service images and the manifest that says
 # which of them to start, with what capabilities. WARP stages /SVC: each service is
@@ -182,7 +187,7 @@ DISK_SERVICES = \
 	k1srv:K1SRV.ELF:net,?k1fs,console \
 	netget:NETGET.ELF:console,net \
 	warpcheck:WARPCHK.ELF:console,net \
-	warpinit:WARPINIT.ELF:fs,console \
+	warpinit:WARPINIT.ELF:fs,?k1fs,?net,console \
 	warp:WARP.ELF:?k1fs,net,console \
 	fatwrite:FATWRITE.ELF:fs,console \
 	k1fscheck:K1FSCHK.ELF:k1fs,console
@@ -296,6 +301,10 @@ test: test-iso $(DISK) $(K1FS_DISK) test-fat test-k1fs
 		&& grep -q 'warp-init: signed /SVC/SVC.IDX: ok' $(BUILD)/serial.log \
 		&& grep -q 'warp-init: tampered index: refused' $(BUILD)/serial.log \
 		&& grep -qE 'warp-init: verified [0-9]+/[0-9]+ services \(0 mismatches\)' $(BUILD)/serial.log \
+		&& grep -q 'warp-init: trial-boot rollback guard: ok' $(BUILD)/serial.log \
+		&& grep -q 'warp-init: online signed svc-index.json: ok' $(BUILD)/serial.log \
+		&& grep -q 'warp-init: rollback index: refused' $(BUILD)/serial.log \
+		&& grep -q 'warp-init: staged update hello (v2) for next boot: ok' $(BUILD)/serial.log \
 		&& grep -q 'warp: install k1k-pkg@1.0.0 on K1FS: ok' $(BUILD)/serial.log \
 		&& grep -q 'warp: tampered archive: refused' $(BUILD)/serial.log \
 		&& grep -q 'warp: upgrade k1k-pkg@2.0.0 on K1FS: ok' $(BUILD)/serial.log \

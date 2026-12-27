@@ -342,14 +342,9 @@ static enum wart_state trial_boot_step(void) {
         uint64_t size = 0;
         int is_dir = 0;
         if (k1kc_stat(prev_path, strlen(prev_path), &size, &is_dir) == 0 && !is_dir) {
-            /* Copy prev back over the pending slot (atomic rename within k1fs). */
-            char stage[K1FS_PATH_CAP];
-            snprintf(stage, sizeof stage, "%s/.rollback-%s", K1FS_PENDING, rec.service);
-            (void)k1kc_unlink(stage, strlen(stage));
-            if (k1kc_create(stage, strlen(stage), "", 0, 1) == 0) {
-                /* k1kc_create with replace; now rename prev over pending. */
-                (void)k1kc_rename(prev_path, strlen(prev_path), pend_path, strlen(pend_path));
-            }
+            /* Restore prev back over the pending slot (atomic rename within k1fs). */
+            (void)k1kc_unlink(pend_path, strlen(pend_path));
+            (void)k1kc_rename(prev_path, strlen(prev_path), pend_path, strlen(pend_path));
         }
         rec.state = WART_ROLLED_BACK;
         char out[512];
@@ -432,11 +427,21 @@ static void step2_online(void) {
         return;
     }
 
-    /* Re-fetch properly with signature verification. */
-    json_len = 0;
-    if (!fetch_verified_index(base, "svc-index.json", net_json, sizeof net_json, &json_len)) {
-        printf("warp-init: online index signature: REFUSED\n");
-        return;
+    /* Verify detached Ed25519 signature over the fetched svc-index.json. */
+    {
+        size_t sig_len = 0;
+        uint8_t sig[64];
+        snprintf(url, sizeof url, "%s/svc-index.json.sig", base);
+        if (!http_get(url, (uint8_t *)net_sig, sizeof net_sig, &sig_len)) {
+            printf("warp-init: online index signature: REFUSED\n");
+            return;
+        }
+        net_sig[sig_len < sizeof net_sig ? sig_len : sizeof net_sig - 1] = '\0';
+        if (!decode_sig(net_sig, sig) ||
+            crypto_ed25519_check(sig, FIXTURE_PUBKEY, net_json, json_len) != 0) {
+            printf("warp-init: online index signature: REFUSED\n");
+            return;
+        }
     }
     printf("warp-init: online signed svc-index.json: ok\n");
 

@@ -77,7 +77,7 @@
 ## K1OS на K1K
 - [x] K1OS загружается на K1K (boot-тест в CI на каждый push)
 - [x] Доставка бинарников сервисов в `/SVC` пакетами WARP: каждый сервис — пакет платформы `k1k-x86_64`, а `make disk` собирает `/SVC` и `MANIFEST.TXT` через `warp --root … --platform k1k-x86_64 install` (WARP 0.4.12; сам WARP на K1K пока не запускается, нужна libc)
-- [x] Серверный терминал и shell `sh` v2 поверх K1K: `kbd` шлёт клавиши в `sh`, тот отвечает через `Console` (`console_write`); опциональные капабилити в манифесте (`?k1fs`), виртуальное пространство путей `/` (FAT16) + `/k1fs` (K1FS), UTF-8 `ls` (`LIST2`), `cd pwd cat write touch mkdir rm rmdir mv cp stat date uname clear uptime mem ver help`; проверяется вводом через QEMU (`make test-shell`). Запуск программ из него ждёт модель процессов и полноценную libc
+- [x] Серверный терминал и shell `sh` v3 поверх K1K: `kbd` шлёт клавиши в `sh`, тот отвечает через `Console` (`console_write`); опциональные капабилити в манифесте (`?k1fs`, `?net`), виртуальное пространство путей `/` (FAT16) + `/k1fs` (K1FS), UTF-8 `ls` (`LIST2`), `SYS_TASK_LIST` (`ps`, `free`), статус пакетов `warp`, `resolve`, `head`, `wc`, `cd pwd cat write touch mkdir rm rmdir mv cp stat date uname clear uptime mem ver help`; проверяется вводом через QEMU (`make test-shell`)
 - [x] Часы реального времени (CMOS RTC → `SYS_CLOCK_REALTIME`, `libc time()`, `date` в shell) и аппаратная энтропия (`RDRAND` с CPUID-проверкой и SplitMix64 fallback → `SYS_GETRANDOM`, `k1kc_entropy`), проверяется в `make test` (`chello: rtc/rng: ok`)
 - [x] Первая библиотека C для K1K (`libc/`): string/stdlib/stdio/ctype/errno/assert/time поверх небольшого слоя сисколлов на Rust (`user/libc-sys`); обычные программы на C собираются под `k1k-x86_64` и работают в ring 3 как сервисы (`user/c/chello`, доставляется WARP-пакетом; `make libc`, `make test-libc`)
 - [x] POSIX-слой в `libc/` (`open`/`read`/`write`/`lseek`/`close`/`stat`/`fstat` поверх `/` FAT16 и `/k1fs` K1FS, `getenv`/`setenv`/`unsetenv`, `clock_gettime`/`gettimeofday`, `rmdir`), проверяется в `chello: posix/env/clock: ok` и хост-тестах (`make test-libc`)
@@ -127,7 +127,7 @@
 - [x] WARP на самом K1K (`user/c/warp` поверх `/k1fs/warp`): скачивает подписанные `.warp` (`tar.gz`) архивы по HTTP через `libc/curl`, проверяет Ed25519-подпись (Monocypher) и SHA-256 (BearSSL, отклоняет подменённые архивы), распаковывает автономным RFC 1951/1952 `inflate.h` + ustar `tar` и выполняет атомарную установку, обновление и откат пакетов на нативном K1FS (`make test` + `mkfs-k1fs verify-warp`)
 - [ ] Необязательный сторонний антивирус: ClamAV (с явной пометкой, что он не наш) пакетом WARP, позже сервис `scan`, который `fs`/WARP спрашивают перед запуском бинаря, по образцу Defender; нужны полноценная libc и сокеты
 - [x] Сервис `warp-init` (шаг 1, офлайн): `tools/warp-disk.sh` формирует и подписывает Ed25519 локальный индекс `/SVC/SVC.IDX` (`SVC.SIG`, `PUBKEY.HEX`); ring-3 сервис `user/c/warpinit` при старте проверяет подпись, отклоняет подмену и сверяет SHA-256 (BearSSL) всех `/SVC/*.ELF` без блокировки загрузки, проверяется в `make test`
-- [ ] Сервис `warp-init` (шаг 2, онлайн): сверка `/SVC` с последним удалённым подписанным индексом (`repos.json`), фоновая докачка дельт/пакетов, переключение активаций на следующей загрузке и пробная загрузка с откатом (`warp rollback`) для системных сервисов (`fs`, `blk`, `net`, `warp-init`)
+- [x] Сервис `warp-init` (шаг 2, онлайн): сверяет `/SVC` с удалённым подписанным `svc-index.json` (`Ed25519` + защита от отката по `index_version` / RFC3339 `expires` с отказом на старый индекс), скачивает и проверяет по SHA-256 обновления в `/k1fs/warp/pending/` для активации при следующей загрузке, ведёт состояние пробной загрузки `boot-trial.txt` с откатом для системных сервисов (`fs`, `blk`, `net`, `warpinit`) и безопасно пропускает онлайн-шаг офлайн (`make test` + `warpinit-test`)
 - [ ] Драйвер GPU NVIDIA — сервис в ring 3 поверх прошивки GSP (по образцу драйвера nova в Linux), доставка через WARP
 
 ## Другие архитектуры
@@ -140,11 +140,11 @@
 
 ## Мелкие известные недоработки
 Шероховатости, замеченные по ходу; ничто не мешает текущей работе, но все стоит закрыть.
-- [ ] `uptime_ns()` слишком грубый, чтобы измерить время сетевого обмена (ping показал «0 us»); нужны часы точнее для сервисов
+- [x] Точный `uptime_ns()` и замер ping RTT в микросекундах: `net` делает spin-yield перед сном и логирует `ping 10.0.2.2: reply, <N> bytes, <M> us` поверх `SYS_TIME` (`clock::now_ns()`), проверяется в `make test`
 - [x] `net` работает по прерываниям MSI-X (`dev_irq` + `Notify`, поллинг оставлен лишь как фолбэк)
 - [x] В `net` добавлены таблица маршрутов IPv4 (LPM) и сборка IPv4-фрагментов (legacy transitional virtio-net намеренно не поддерживается)
 - [x] `net` обслуживает до 8 одновременных TCP-сокетов (`LISTEN`/`ACCEPT`) и до 8 UDP-сокетов (`UDP_BIND`/`SENDTO`/`RECVFROM`/`CLOSE`) по IPC параллельно с исходящими клиентами
-- [ ] DNS в `make test` только пишется в лог (в CI может не быть внешнего резолвера); локальный резолвер на стороне хоста позволил бы требовать его в тесте
+- [x] Локальный UDP DNS-резолвер на хосте (`tools/fixture-server.py` на `:18793`, отвечает `k1k.test` / `fixture.k1k.test` → `10.0.2.2`), интегрирован в загрузку `net` и `netproto::RESOLVE`; `net] dns: k1k.test is 10.0.2.2` теперь обязательно проверяется в `make test` без внешнего интернета
 - [ ] `make test-kvm` не гоняется в CI после изменений шелла, libc и сети
 - [ ] WARP 0.4.12 опубликован только для x86_64: сборки aarch64 (OrbStack на маке), Termux (android_aarch64) и macOS остались 0.4.9
 - [x] Ссылка на raw-индекс GitVerse у WARP-репозитория `k1os` проверена
