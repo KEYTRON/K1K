@@ -101,6 +101,88 @@ fn garbage_block() -> [u8; BLOCK] {
     g
 }
 
+
+const WARP_V1: &str = "k1k-demo-1.0.0";
+const WARP_V2: &str = "k1k-demo-2.0.0";
+const WARP_ACTIVE: &str = "/warp/active/k1k-demo";
+const WARP_NEXT: &str = "/warp/staging/k1k-demo.next";
+const WARP_PREV: &str = "/warp/prev/k1k-demo";
+
+/// The activation record a package version leaves in /warp/active.
+fn warp_record(ver: &str) -> Vec<u8> {
+    format!("k1k-demo -> /warp/store/{ver} (version {ver})\n").into_bytes()
+}
+
+/// Install one version into the store: a long-named version directory with
+/// manifest.json and payload.
+fn warp_install<D: fat::BlockDevice>(fs: &mut K1fs, dev: &mut D, ver: &str) -> Result<(), K1fsErr> {
+    let dir = format!("/warp/store/{ver}");
+    let _ = fs.mkdir(dev, &dir);
+    fs.create_file_opt(
+        dev,
+        &format!("{dir}/manifest.json"),
+        format!("{{\"name\":\"k1k-demo\",\"version\":\"{ver}\"}}\n").as_bytes(),
+        true,
+    )?;
+    fs.create_file_opt(
+        dev,
+        &format!("{dir}/payload"),
+        format!("payload-{ver}").as_bytes(),
+        true,
+    )
+}
+
+/// Stage the record for `ver` and activate it with one atomic cross-directory
+/// rename over the current active record.
+fn warp_activate<D: fat::BlockDevice>(
+    fs: &mut K1fs,
+    dev: &mut D,
+    ver: &str,
+) -> Result<(), K1fsErr> {
+    let _ = fs.unlink(dev, WARP_NEXT);
+    fs.create_file(dev, WARP_NEXT, &warp_record(ver))?;
+    fs.rename(dev, WARP_NEXT, WARP_ACTIVE)
+}
+
+/// Install `to`, snapshot the live record into /warp/prev, then activate.
+fn warp_upgrade<D: fat::BlockDevice>(fs: &mut K1fs, dev: &mut D, to: &str) -> Result<(), K1fsErr> {
+    warp_install(fs, dev, to)?;
+    let live = warp_read(fs, dev, WARP_ACTIVE).ok_or(K1fsErr::NoEnt)?;
+    fs.create_file_opt(dev, WARP_PREV, &live, true)?;
+    warp_activate(fs, dev, to)
+}
+
+fn warp_read<D: fat::BlockDevice>(fs: &K1fs, dev: &mut D, path: &str) -> Option<Vec<u8>> {
+    let ino = fs.lookup(dev, path).ok()?;
+    let mut out = vec![0u8; ino.size as usize];
+    let n = fs.read_file(dev, &ino, 0, &mut out).ok()?;
+    out.truncate(n);
+    Some(out)
+}
+
+/// After any power cut the volume must scan cleanly and the active record must
+/// be exactly one whole version - never missing, never partial.
+fn warp_check(image: &str, blocks: u64) {
+    let mut disk = Disk(
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(image)
+            .expect("open for warp check"),
+    );
+    let fs = K1fs::mount(&mut disk, blocks).expect("mount after warp power cut");
+    assert!(
+        fs.free_count() <= fs.sb.total_blocks,
+        "block accounting must stay inside the volume"
+    );
+    let active = warp_read(&fs, &mut disk, WARP_ACTIVE).expect("active record must never go missing");
+    assert!(
+        active == warp_record(WARP_V1) || active == warp_record(WARP_V2),
+        "active record must be cleanly 1.0.0 or 2.0.0, got {:?}",
+        core::str::from_utf8(&active).unwrap_or("<binary>")
+    );
+}
+
 fn main() {
     let image = env::args().nth(1).expect("usage: k1fs-test <disk.img>");
     let file = OpenOptions::new()
@@ -868,6 +950,128 @@ fn main() {
         "k1fs: multi-page directory lookup ({} pages, 110 entries): ok",
         many.dir_pages
     );
+
+
+    // 26. The native WARP store on K1FS: long versioned names under
+    //     /warp/store, a staged record under /warp/staging, the live one under
+    //     /warp/active and the previous one under /warp/prev. Activation is a
+    //     single atomic cross-directory rename.
+    K1fs::mkfs(&mut disk, blocks).expect("mkfs for warp store");
+    let mut fs = K1fs::mount(&mut disk, blocks).expect("mount for warp store");
+    fs.init_root(&mut disk).expect("warp root");
+    for dir in [
+        "/warp",
+        "/warp/store",
+        "/warp/staging",
+        "/warp/active",
+        "/warp/prev",
+    ] {
+        fs.mkdir(&mut disk, dir).expect("mkdir warp layout");
+    }
+    warp_install(&mut fs, &mut disk, WARP_V1).expect("install 1.0.0");
+    warp_activate(&mut fs, &mut disk, WARP_V1).expect("activate 1.0.0");
+    assert_eq!(
+        warp_read(&fs, &mut disk, WARP_ACTIVE).expect("active 1.0.0"),
+        warp_record(WARP_V1)
+    );
+    assert!(
+        warp_read(&fs, &mut disk, WARP_NEXT).is_none(),
+        "activation must consume the staged record"
+    );
+    assert!(
+        warp_read(&fs, &mut disk, "/warp/store/k1k-demo-1.0.0/manifest.json").is_some(),
+        "the long-named store manifest must resolve"
+    );
+    warp_upgrade(&mut fs, &mut disk, WARP_V2).expect("upgrade to 2.0.0");
+    assert_eq!(
+        warp_read(&fs, &mut disk, WARP_ACTIVE).expect("active 2.0.0"),
+        warp_record(WARP_V2)
+    );
+    assert_eq!(
+        warp_read(&fs, &mut disk, WARP_PREV).expect("prev holds 1.0.0"),
+        warp_record(WARP_V1)
+    );
+    warp_activate(&mut fs, &mut disk, WARP_V1).expect("rollback to 1.0.0");
+    assert_eq!(
+        warp_read(&fs, &mut disk, WARP_ACTIVE).expect("rolled back"),
+        warp_record(WARP_V1)
+    );
+    warp_activate(&mut fs, &mut disk, WARP_V2).expect("re-activate 2.0.0");
+    let remounted = K1fs::mount(&mut disk, blocks).expect("remount warp store");
+    assert_eq!(
+        warp_read(&remounted, &mut disk, WARP_ACTIVE).expect("active survives remount"),
+        warp_record(WARP_V2)
+    );
+    println!("k1fs: warp store install/activate/upgrade/rollback lifecycle: ok");
+
+    // 27. Power cut at every single block write of an atomic upgrade
+    //     (1.0.0 -> 2.0.0) and of an atomic rollback (2.0.0 -> 1.0.0): after
+    //     each cut the volume remounts with a clean scan and the active record
+    //     is always one whole version.
+    K1fs::mkfs(&mut disk, blocks).expect("mkfs for warp crash");
+    let mut fs = K1fs::mount(&mut disk, blocks).expect("mount for warp crash");
+    fs.init_root(&mut disk).expect("warp crash root");
+    for dir in [
+        "/warp",
+        "/warp/store",
+        "/warp/staging",
+        "/warp/active",
+        "/warp/prev",
+    ] {
+        fs.mkdir(&mut disk, dir).expect("mkdir warp crash layout");
+    }
+    warp_install(&mut fs, &mut disk, WARP_V1).expect("crash install 1.0.0");
+    warp_activate(&mut fs, &mut disk, WARP_V1).expect("crash activate 1.0.0");
+    disk.0.seek(SeekFrom::Start(0)).expect("rewind for upgrade snapshot");
+    let mut snap3 = Vec::new();
+    disk.0.read_to_end(&mut snap3).expect("upgrade snapshot");
+
+    let up_writes = {
+        let mut cd = CountingDisk {
+            file: restore(&image, &snap3),
+            writes: 0,
+        };
+        let mut fs = K1fs::mount(&mut cd, blocks).expect("counting upgrade mount");
+        warp_upgrade(&mut fs, &mut cd, WARP_V2).expect("counting upgrade");
+        cd.writes
+    };
+    for cut in 0..up_writes {
+        let mut fd = FaultDisk {
+            file: restore(&image, &snap3),
+            cut,
+        };
+        let mut fs = K1fs::mount(&mut fd, blocks).expect("fault upgrade mount");
+        let _ = warp_upgrade(&mut fs, &mut fd, WARP_V2);
+        warp_check(&image, blocks);
+    }
+    println!("k1fs: power cut at every write of a warp upgrade keeps one whole version: ok ({up_writes} cuts)");
+
+    let mut fs = K1fs::mount(&mut disk, blocks).expect("mount before rollback crash");
+    warp_install(&mut fs, &mut disk, WARP_V2).expect("install 2.0.0");
+    warp_activate(&mut fs, &mut disk, WARP_V2).expect("activate 2.0.0");
+    disk.0.seek(SeekFrom::Start(0)).expect("rewind for rollback snapshot");
+    let mut snap4 = Vec::new();
+    disk.0.read_to_end(&mut snap4).expect("rollback snapshot");
+
+    let rb_writes = {
+        let mut cd = CountingDisk {
+            file: restore(&image, &snap4),
+            writes: 0,
+        };
+        let mut fs = K1fs::mount(&mut cd, blocks).expect("counting rollback mount");
+        warp_activate(&mut fs, &mut cd, WARP_V1).expect("counting rollback");
+        cd.writes
+    };
+    for cut in 0..rb_writes {
+        let mut fd = FaultDisk {
+            file: restore(&image, &snap4),
+            cut,
+        };
+        let mut fs = K1fs::mount(&mut fd, blocks).expect("fault rollback mount");
+        let _ = warp_activate(&mut fs, &mut fd, WARP_V1);
+        warp_check(&image, blocks);
+    }
+    println!("k1fs: power cut at every write of a warp rollback keeps one whole version: ok ({rb_writes} cuts)");
 
     println!("k1fs: all superblock, allocator, metadata and mutation checks passed");
 }

@@ -12,6 +12,7 @@ extern crate alloc;
 
 use alloc::alloc::{Layout, alloc, dealloc};
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::{c_char, c_int};
 
@@ -130,14 +131,15 @@ pub unsafe extern "C" fn k1kc_load(
     else {
         return -3;
     };
-    let Some(ep) = granted("fs") else {
+    let (cap, sub) = route(path);
+    let Some(ep) = granted(cap) else {
         return -1;
     };
     let Ok(mut fs) = FileClient::new(Cap(ep.0), 16) else {
         return -2;
     };
     let result = (|| {
-        let file = fs.open(path).map_err(|_| -3)?;
+        let file = fs.open(&sub).map_err(|_| -3)?;
         let mut data = Vec::new();
         let read = fs.read_all(file, &mut data);
         let _ = fs.close(file);
@@ -176,8 +178,36 @@ pub unsafe extern "C" fn k1kc_unload(ptr: *mut u8, len: usize) {
 /// capability, -2 when the file service cannot be reached. One short
 /// connection per call, like [`k1kc_load`]: the service takes one client at a
 /// time.
-fn with_fs(op: impl FnOnce(&mut FileClient) -> core::result::Result<(), u64>) -> c_int {
-    let Some(ep) = granted("fs") else {
+/// `k1kc_rename` across the two volumes: the two names live on different
+/// filesystems, so there is nothing to rename.
+pub const K1KC_EXDEV: c_int = -3;
+
+/// Which volume a path lives on, and the path as that volume sees it.
+///
+/// `/k1fs` and `/k1fs/...` belong to the optional native K1FS volume and
+/// arrive there with the prefix stripped (`/` for the volume root);
+/// everything else belongs to the FAT16 compatibility volume. A program
+/// without a `k1fs` grant never routes there, so its behaviour is exactly
+/// what it was before the second volume existed.
+fn route(path: &str) -> (&'static str, String) {
+    if path == "/k1fs" {
+        ("k1fs", String::from("/"))
+    } else if let Some(rest) = path.strip_prefix("/k1fs/") {
+        let mut sub = String::with_capacity(rest.len() + 1);
+        sub.push('/');
+        sub.push_str(rest);
+        ("k1fs", sub)
+    } else {
+        ("fs", String::from(path))
+    }
+}
+
+/// One short connection to the volume `cap` names: the operation runs on its
+/// `FileClient`, then the connection is dropped (the file service takes one
+/// client at a time). 0 on success, the fsproto status on refusal, -1 without
+/// the capability, -2 when the service cannot be reached.
+fn with_vol(cap: &str, op: impl FnOnce(&mut FileClient) -> core::result::Result<(), u64>) -> c_int {
+    let Some(ep) = granted(cap) else {
         return -1;
     };
     let Ok(mut fs) = FileClient::new(Cap(ep.0), 16) else {
@@ -191,11 +221,21 @@ fn with_fs(op: impl FnOnce(&mut FileClient) -> core::result::Result<(), u64>) ->
     }
 }
 
+/// Run `op` against the volume `path` routes to, with the sub-path that
+/// volume expects.
+fn with_routed(
+    path: &str,
+    op: impl FnOnce(&mut FileClient, &str) -> core::result::Result<(), u64>,
+) -> c_int {
+    let (cap, sub) = route(path);
+    with_vol(cap, |fs| op(fs, &sub))
+}
+
 fn fs_path<'a>(path: *const u8, path_len: usize) -> Option<&'a str> {
     core::str::from_utf8(unsafe { core::slice::from_raw_parts(path, path_len) }).ok()
 }
 
-/// Create one subdirectory (8.3 name, the parent must exist).
+/// Create one subdirectory (the parent must exist).
 ///
 /// # Safety
 /// `path` must be valid for `path_len` bytes.
@@ -204,11 +244,11 @@ pub unsafe extern "C" fn k1kc_mkdir(path: *const u8, path_len: usize) -> c_int {
     let Some(path) = fs_path(path, path_len) else {
         return fsproto::INVAL as c_int;
     };
-    with_fs(|fs| fs.mkdir(path))
+    with_routed(path, |fs, p| fs.mkdir(p))
 }
 
-/// Create an 8.3 file in any existing directory, with the whole content in
-/// one call; `replace` swaps an existing regular file atomically.
+/// Create a file in any existing directory, with the whole content in one
+/// call; `replace` swaps an existing regular file atomically.
 ///
 /// # Safety
 /// `path` must be valid for `path_len` bytes; `data` for `data_len`.
@@ -228,10 +268,10 @@ pub unsafe extern "C" fn k1kc_create(
     } else {
         unsafe { core::slice::from_raw_parts(data, data_len) }
     };
-    with_fs(|fs| fs.create(path, data, replace != 0))
+    with_routed(path, |fs, p| fs.create(p, data, replace != 0))
 }
 
-/// Remove one regular file. Directories are refused: there is no rmdir.
+/// Remove one regular file; directories are refused (see [`k1kc_rmdir`]).
 ///
 /// # Safety
 /// `path` must be valid for `path_len` bytes.
@@ -240,10 +280,12 @@ pub unsafe extern "C" fn k1kc_unlink(path: *const u8, path_len: usize) -> c_int 
     let Some(path) = fs_path(path, path_len) else {
         return fsproto::INVAL as c_int;
     };
-    with_fs(|fs| fs.unlink(path))
+    with_routed(path, |fs, p| fs.unlink(p))
 }
 
-/// Rename within one directory; the new name must not exist.
+/// Rename within one volume; an existing destination is replaced
+/// atomically. Both names must live on the same volume: a rename across
+/// `/` and `/k1fs` is [`K1KC_EXDEV`].
 ///
 /// # Safety
 /// Both paths must be valid for their lengths.
@@ -257,7 +299,25 @@ pub unsafe extern "C" fn k1kc_rename(
     let (Some(old), Some(new)) = (fs_path(old_path, old_len), fs_path(new_path, new_len)) else {
         return fsproto::INVAL as c_int;
     };
-    with_fs(|fs| fs.rename(old, new))
+    let (old_cap, old_sub) = route(old);
+    let (new_cap, new_sub) = route(new);
+    if old_cap != new_cap {
+        return K1KC_EXDEV;
+    }
+    with_vol(old_cap, |fs| fs.rename(&old_sub, &new_sub))
+}
+
+/// Remove one empty directory; a non-empty one is refused with
+/// `fsproto::NOTEMPTY`.
+///
+/// # Safety
+/// `path` must be valid for `path_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn k1kc_rmdir(path: *const u8, path_len: usize) -> c_int {
+    let Some(path) = fs_path(path, path_len) else {
+        return fsproto::INVAL as c_int;
+    };
+    with_routed(path, |fs, p| fs.rmdir(p))
 }
 
 /// One client connection to the `net` service: its request endpoint, our reply

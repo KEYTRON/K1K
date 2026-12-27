@@ -23,6 +23,14 @@ const PKG_NAME: &str = "k1k-demo-пакет.bin";
 const STAGE_PKG: &str = "/warp/stage/k1k-demo-пакет.bin";
 const ACTIVE_PKG: &str = "/warp/active/k1k-demo-пакет.bin";
 const PAYLOAD_LEN: usize = 9000;
+const STORE_DIR: &str = "/warp/store";
+const STAGING_DIR: &str = "/warp/staging";
+const PREV_DIR: &str = "/warp/prev";
+const NEXT_RECORD: &str = "/warp/staging/k1k-demo.next";
+const ACTIVE_RECORD: &str = "/warp/active/k1k-demo";
+const PREV_RECORD: &str = "/warp/prev/k1k-demo";
+const V1: &str = "k1k-demo-1.0.0";
+const V2: &str = "k1k-demo-2.0.0";
 
 fn fail(what: &str) -> ! {
     log!("k1fscheck: FAIL: {}", what);
@@ -33,6 +41,58 @@ fn fill_pattern(buf: &mut [u8]) {
     for (i, b) in buf.iter_mut().enumerate() {
         *b = ((i * 37 + 13) & 0xff) as u8;
     }
+}
+
+/// The activation record a package version leaves in /warp/active.
+fn record(ver: &str) -> alloc::vec::Vec<u8> {
+    alloc::format!("k1k-demo -> /warp/store/{ver} (version {ver})\n").into_bytes()
+}
+
+fn store_path(ver: &str, name: &str) -> alloc::string::String {
+    alloc::format!("{STORE_DIR}/{ver}/{name}")
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+fn read_all(fs: &FileClient, path: &str) -> alloc::vec::Vec<u8> {
+    let f = fs.open(path).unwrap_or_else(|_| fail("open for read"));
+    let mut out = alloc::vec::Vec::new();
+    fs.read_all(f, &mut out)
+        .unwrap_or_else(|_| fail("read_all"));
+    let _ = fs.close(f);
+    out
+}
+
+/// Install one version into the store: a long-named version directory with
+/// manifest.json and payload.
+fn install(fs: &FileClient, ver: &str) {
+    let dir = alloc::format!("{STORE_DIR}/{ver}");
+    if let Err(e) = fs.mkdir(&dir)
+        && e != EXISTS
+    {
+        fail("mkdir store package");
+    }
+    let manifest = alloc::format!("{{\"name\":\"k1k-demo\",\"version\":\"{ver}\"}}\n");
+    fs.create(&store_path(ver, "manifest.json"), manifest.as_bytes(), true)
+        .unwrap_or_else(|_| fail("create manifest.json"));
+    let mut payload = alloc::vec![0u8; PAYLOAD_LEN];
+    for (i, b) in payload.iter_mut().enumerate() {
+        *b = ((i * 31 + 7) as u8) ^ ver.as_bytes()[ver.len() - 1];
+    }
+    fs.create(&store_path(ver, "payload"), &payload, true)
+        .unwrap_or_else(|_| fail("create payload"));
+}
+
+/// Stage the record for `ver` and activate it with one atomic cross-directory
+/// rename over the current /warp/active/k1k-demo.
+fn activate(fs: &FileClient, ver: &str) {
+    let _ = fs.unlink(NEXT_RECORD);
+    fs.create(NEXT_RECORD, &record(ver), false)
+        .unwrap_or_else(|_| fail("stage next record"));
+    fs.rename(NEXT_RECORD, ACTIVE_RECORD)
+        .unwrap_or_else(|_| fail("atomic activation"));
 }
 
 fn main() -> ! {
@@ -121,6 +181,58 @@ fn main() -> ! {
         fail("/warp/stage still exists after rmdir");
     }
     log!("k1fscheck: cross-dir activate/rmdir: ok");
+
+    // 7. The native K1FS WARP store: versioned packages under /warp/store, a
+    //    staged record under /warp/staging, the live one under /warp/active
+    //    and the previous one under /warp/prev. Every activation is one
+    //    atomic cross-directory rename.
+    for dir in [STORE_DIR, STAGING_DIR, PREV_DIR] {
+        if let Err(e) = fs.mkdir(dir)
+            && e != EXISTS
+        {
+            fail("mkdir warp store layout");
+        }
+    }
+
+    install(&fs, V1);
+    activate(&fs, V1);
+    if read_all(&fs, ACTIVE_RECORD) != record(V1) {
+        fail("1.0.0 activation record");
+    }
+    if fs.stat(NEXT_RECORD).is_ok() {
+        fail("staging record survived activation");
+    }
+
+    // Upgrade: snapshot the live record to /warp/prev, then atomically
+    // overwrite /warp/active with the 2.0.0 record.
+    install(&fs, V2);
+    let live = read_all(&fs, ACTIVE_RECORD);
+    fs.create(PREV_RECORD, &live, true)
+        .unwrap_or_else(|_| fail("snapshot prev record"));
+    activate(&fs, V2);
+    if read_all(&fs, ACTIVE_RECORD) != record(V2) {
+        fail("2.0.0 activation record");
+    }
+    if read_all(&fs, PREV_RECORD) != record(V1) {
+        fail("prev snapshot must hold 1.0.0");
+    }
+
+    // Rollback to 1.0.0, then re-activate 2.0.0 and leave it on disk.
+    activate(&fs, V1);
+    if read_all(&fs, ACTIVE_RECORD) != record(V1) {
+        fail("rollback record");
+    }
+    activate(&fs, V2);
+    if read_all(&fs, ACTIVE_RECORD) != record(V2) {
+        fail("re-activation record");
+    }
+    if !contains(
+        &read_all(&fs, &store_path(V2, "manifest.json")),
+        V2.as_bytes(),
+    ) {
+        fail("store manifest must name 2.0.0");
+    }
+    log!("k1fscheck: warp store activate/rollback: ok");
     exit(0)
 }
 

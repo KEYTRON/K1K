@@ -123,6 +123,37 @@ fn main() {
                 matches!(fs.lookup(&mut disk, "/warp/stage"), Err(K1fsErr::NoEnt)),
                 "/warp/stage must stay removed after rmdir"
             );
+            // The WARP store the guest built: the 2.0.0 package manifest and
+            // the activation record that survived the rollback round-trip.
+            let manifest = fs
+                .lookup(&mut disk, "/warp/store/k1k-demo-2.0.0/manifest.json")
+                .expect("WARP store manifest must survive remount");
+            let mut mbuf = vec![0u8; manifest.size as usize];
+            fs.read_file(&mut disk, &manifest, 0, &mut mbuf)
+                .expect("read store manifest");
+            assert!(
+                mbuf.windows(14).any(|w| w == b"k1k-demo-2.0.0"),
+                "store manifest must name k1k-demo-2.0.0"
+            );
+
+            let active = fs
+                .lookup(&mut disk, "/warp/active/k1k-demo")
+                .expect("WARP activation record must survive remount");
+            let mut abuf = vec![0u8; active.size as usize];
+            fs.read_file(&mut disk, &active, 0, &mut abuf)
+                .expect("read activation record");
+            assert!(
+                abuf.windows(14).any(|w| w == b"k1k-demo-2.0.0"),
+                "active record must name k1k-demo-2.0.0"
+            );
+            assert!(
+                matches!(
+                    fs.lookup(&mut disk, "/warp/staging/k1k-demo.next"),
+                    Err(K1fsErr::NoEnt)
+                ),
+                "the staged record must be consumed by activation"
+            );
+
             println!(
                 "mkfs-k1fs: verify: ok (slot {}, gen {}, {} free blocks)",
                 fs.slot as char,

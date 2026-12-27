@@ -1,10 +1,11 @@
-/* Writable files on the FAT16 volume, POSIX-shaped: mkdir (sys/stat.h),
-   unlink (unistd.h) and rename (stdio.h) sit on the k1kc_* calls from
+/* Writable files, POSIX-shaped: mkdir (sys/stat.h), unlink and rmdir
+   (unistd.h) and rename (stdio.h) sit on the k1kc_* calls from
    k1k.h, translating the fsproto status into errno. Creating a file with
    its content is one K1K-specific call — k1kc_create — because the file
    service has no open-for-write: the whole payload travels in one request. */
 #include <errno.h>
 #include <string.h>
+#include <unistd.h>
 #include <sys/stat.h>
 #include <k1k.h>
 
@@ -16,7 +17,9 @@ static int fs_errno(int status) {
     case 6: return EINVAL;   /* invalid name or request */
     case 7: return ENOSPC;   /* the disk (or the buffer) is full */
     case 10: return EEXIST;  /* the name already exists */
-    case -1: return EACCES;  /* no fs capability */
+    case 11: return ENOTEMPTY; /* directory not empty */
+    case -1: return EACCES;  /* no capability for that volume */
+    case -3: return EXDEV;   /* rename across the two volumes */
     default: return EIO;
     }
 }
@@ -31,6 +34,13 @@ int mkdir(const char *path, mode_t mode) {
 
 int unlink(const char *path) {
     int r = k1kc_unlink(path, strlen(path));
+    if (r == 0) return 0;
+    errno = fs_errno(r);
+    return -1;
+}
+
+int rmdir(const char *path) {
+    int r = k1kc_rmdir(path, strlen(path));
     if (r == 0) return 0;
     errno = fs_errno(r);
     return -1;

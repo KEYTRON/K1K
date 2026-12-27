@@ -6,9 +6,11 @@ extern int errno;
 #define ENOMEM 12
 #define EACCES 13
 #define EEXIST 17
+#define EXDEV 18
 #define ENOTDIR 20
 #define EISDIR 21
 #define EINVAL 22
 #define ENOSPC 28
 #define ERANGE 34
+#define ENOTEMPTY 39
 #endif
