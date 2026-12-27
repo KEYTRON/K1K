@@ -61,10 +61,16 @@ pub const MKDIR: u64 = 11;
 /// disappears before the cluster chain is released, so a crash can only leak
 /// space. Directories are refused.
 pub const UNLINK: u64 = 12;
-/// Request block `[old_off, old_len, new_off, new_len]`. Renames within one
-/// directory; the new name must not exist. Moving between directories is a
-/// create plus an unlink, not a rename.
+/// Request block `[old_off, old_len, new_off, new_len]`. Renames a file or
+/// directory. FAT16 allows same-directory renames without overwrite; K1FS
+/// allows same- or cross-directory renames and atomic file overwrite.
 pub const RENAME: u64 = 13;
+/// Request block `[path_off, path_len, rec_off, buf_len]`. Lists a directory
+/// with variable-length UTF-8 names into `buf[rec_off..rec_off+buf_len]`.
+/// Reply: `(OK, count, bytes_written)`.
+pub const LIST2: u64 = 14;
+/// Request block `[path_off, path_len]`. Removes one empty directory.
+pub const RMDIR: u64 = 15;
 
 /// Reply status codes, in `w0`. Anything but [`OK`] leaves `w1`/`w2` unset.
 pub const OK: u64 = 0;
@@ -80,6 +86,12 @@ pub const TOOBIG: u64 = 8;
 pub const NOCONN: u64 = 9;
 /// The name already exists (create without replace, mkdir, rename target).
 pub const EXISTS: u64 = 10;
+/// `RMDIR` on a directory that still holds entries.
+pub const NOTEMPTY: u64 = 11;
+
+/// Fixed header bytes of one [`LIST2`] record before the UTF-8 name:
+/// `[name_len: u16, kind: u8 (1=file, 2=dir), flags: u8, rec_len: u32, size: u64]`.
+pub const UTF8_DIR_HDR: usize = 16;
 
 /// Bytes one directory listing record occupies: the 8.3 name, the attribute
 /// byte and the size.
@@ -150,6 +162,7 @@ pub fn status_name(code: u64) -> &'static str {
         TOOBIG => "request too large",
         NOCONN => "not connected",
         EXISTS => "already exists",
+        NOTEMPTY => "directory not empty",
         _ => "unknown status",
     }
 }
@@ -196,4 +209,34 @@ pub fn put_dir_rec(buf: &mut [u8], off: u64, rec: &DirRec) -> bool {
     dst[11] = rec.attr;
     dst[12..16].copy_from_slice(&rec.size.to_le_bytes());
     true
+}
+
+/// Write one variable-length UTF-8 [`LIST2`] record at `off` (within `limit`
+/// bytes from the buffer base). Returns the 8-byte-aligned record length if it
+/// fit, or `None` if the caller's listing buffer is full.
+pub fn put_utf8_dir_rec(
+    buf: &mut [u8],
+    off: usize,
+    limit: usize,
+    name: &[u8],
+    is_dir: bool,
+    size: u64,
+) -> Option<usize> {
+    if name.len() > MAX_PATH {
+        return None;
+    }
+    let rec_len = (UTF8_DIR_HDR + name.len() + 7) & !7;
+    let end = off.checked_add(rec_len)?;
+    if end > limit || end > buf.len() {
+        return None;
+    }
+    let dst = &mut buf[off..end];
+    dst.fill(0);
+    dst[0..2].copy_from_slice(&(name.len() as u16).to_le_bytes());
+    dst[2] = if is_dir { 2 } else { 1 };
+    dst[3] = 0;
+    dst[4..8].copy_from_slice(&(rec_len as u32).to_le_bytes());
+    dst[8..16].copy_from_slice(&size.to_le_bytes());
+    dst[UTF8_DIR_HDR..UTF8_DIR_HDR + name.len()].copy_from_slice(name);
+    Some(rec_len)
 }

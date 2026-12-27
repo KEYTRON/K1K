@@ -148,6 +148,9 @@ pub mod blkproto {
     /// everything submitted before it is durable - the barrier a K1FS
     /// commit publishes through. No arguments, no data.
     pub const FLUSH: u64 = 5;
+    /// Client → blk: query geometry. Replies `(STATUS_OK, total_sectors,
+    /// sector_bytes)` so storage services like K1FS know the volume size.
+    pub const INFO: u64 = 6;
     /// blk → client: w0 = status (0 = ok), w1 = blocks transferred,
     /// w2 = block size in bytes.
     pub const STATUS_OK: u64 = 0;

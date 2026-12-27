@@ -74,6 +74,8 @@ fn dispatch(
         CREATE => op_create(fs, dev, scratch, buf),
         UNLINK => op_unlink(fs, dev, scratch, buf),
         RENAME => op_rename(fs, dev, scratch, buf),
+        LIST2 => op_list2(fs, dev, scratch, buf),
+        RMDIR => (INVAL, 0, 0),
         _ => (INVAL, 0, 0),
     };
     if result.0 != OK {
@@ -362,6 +364,67 @@ fn op_list(fs: &mut Fat, dev: &mut Blk, scratch: &mut [u8], buf: &mut [u8]) -> R
         return (NOSPC, 0, 0);
     }
     (OK, count, 0)
+}
+
+fn op_list2(fs: &mut Fat, dev: &mut Blk, scratch: &mut [u8], buf: &mut [u8]) -> Reply {
+    let path = match take_path(buf) {
+        Ok(p) => p,
+        Err(e) => return (e, 0, 0),
+    };
+    let rec_off = req_u64(buf, 2) as usize;
+    let buf_len = req_u64(buf, 3) as usize;
+    if buf_len == 0
+        || rec_off
+            .checked_add(buf_len)
+            .is_none_or(|end| end > buf.len())
+    {
+        return (NOSPC, 0, 0);
+    }
+    let cluster = if path == "/" {
+        0
+    } else {
+        let (dir, _leaf) = match crate::paths::split_parent(fs, dev, path, scratch) {
+            Ok(v) => v,
+            Err(()) => return (NOENT, 0, 0),
+        };
+        match fs.lookup(dev, dir, crate::paths::leaf_name(path), scratch) {
+            Ok(Some(e)) if e.is_dir() => e.cluster,
+            Ok(Some(_)) => return (NOTDIR, 0, 0),
+            Ok(None) => return (NOENT, 0, 0),
+            Err(()) => return (IO, 0, 0),
+        }
+    };
+    let limit = rec_off + buf_len;
+    let mut pos = rec_off;
+    let mut count = 0u64;
+    let mut full = false;
+    let result = fs.read_dir(dev, cluster, scratch, |e| {
+        if full {
+            return;
+        }
+        let rec = DirRec {
+            name: e.name,
+            attr: e.attr,
+            size: e.size,
+        };
+        let mut tmp = [0u8; 13];
+        let name = rec.display(&mut tmp);
+        if let Some(written) =
+            put_utf8_dir_rec(buf, pos, limit, name.as_bytes(), e.is_dir(), e.size as u64)
+        {
+            pos += written;
+            count += 1;
+        } else {
+            full = true;
+        }
+    });
+    if result.is_err() {
+        return (IO, 0, 0);
+    }
+    if full {
+        return (NOSPC, 0, 0);
+    }
+    (OK, count, (pos - rec_off) as u64)
 }
 
 fn op_close(open: &mut [Option<DirEntry>; MAX_OPEN], buf: &[u8]) -> Reply {

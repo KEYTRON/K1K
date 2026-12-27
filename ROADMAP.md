@@ -95,6 +95,14 @@ Stages go in order: `[x]` is done, `[ ]` is planned. The current stage is the fi
 - [x] The part of libcurl that WARP uses, natively (`libc/curl`, header `curl/curl.h`): easy interface with URL, write/progress callbacks, headers, POST, HEAD, redirects, timeouts, HTTP and HTTPS over `net` and BearSSL, and `RESOLVE` (DNS by IPC) in `netproto`; `make test` runs GET, HTTPS, HEAD, a 404 with `FAILONERROR`, a redirect and a progress callback. It is not libcurl itself: that would need most of POSIX
 - [x] Writable compatibility volume, first safe slice: FAT16 creates a new root-level 8.3 file over `fs → blk → NVMe` IPC; the FAT chain and payload are written before the directory entry publishes, and `make test` remounts the image after QEMU to check the write. Not a general POSIX API and not a WARP store
 - [x] FAT16 compatibility API: subdirectories, controlled replace, unlink and rename with the crash semantics spelled out in `user/svc/fs/src/fat.rs` — private FAT state and payload land before the directory entry publishes (create/mkdir), replace repoints the entry in one sector write and releases the old chain afterwards, and unlink marks the name deleted before freeing the chain, so a power failure can leak clusters but never leave a dangling entry. IPC opcodes `MKDIR`/`CREATE` (with the `CREATE_REPLACE` flag)/`UNLINK`/`RENAME`, client `FileClient::{mkdir,create,unlink,rename}`; rename stays within one directory and there is no rmdir. Covered by the `make test-fat` host regression (on a scratch image, so it does not trip the guest) and by the `fatwrite` service in QEMU with a remount after exit. C adapter: `k1kc_mkdir/create/unlink/rename` in `user/libc-sys`, with `mkdir`/`unlink`/`rename` in the C library on top (errno with EEXIST/ENOTDIR/ENOSPC), all exercised by chello in `make test`; creating a file with its content is the K1K-specific `k1kc_create`, as the service has no open-for-write. Next: either data migration or moving WARP to K1FS
+- [x] K1FS plain (slices 1–7): native crash-safe file system for K1OS (A/B
+  superblocks, CoW metadata, CRC32, extents, UTF-8 directories, NVMe/blkproto
+  FLUSH barrier, atomic cross-directory rename, rmdir, live post-commit block
+  reclamation, power-cut regression at every write) and a dedicated ring-3
+  `k1fs` service over a second NVMe (`blk1`) with `blkproto::INFO`, UTF-8
+  `fsproto::LIST2` and `RMDIR`; verified end-to-end by `k1fscheck` and
+  post-QEMU `mkfs-k1fs verify` in `make test` (design: [docs/K1FS.ru.md](docs/K1FS.ru.md))
+- [ ] K1FS slice 8: move the WARP store and atomic package activation onto K1FS
 - [ ] WARP's own POSIX needs on K1K: files and directories (a writable file system), `stat`/`rename`/`unlink`, `fork`/`exec` or a spawn call, time, `getenv`
 - [ ] WARP running on K1K itself: `warp install` on the target, not staged from a host (today `/SVC` is staged by `warp --root … --platform k1k-x86_64`)
 - [ ] Optional third-party antivirus: ClamAV (clearly marked as not ours) as a WARP package, and later a `scan` service that `fs`/WARP ask before a binary runs, Defender-style; needs the full libc and sockets
@@ -139,5 +147,7 @@ Rough edges noticed along the way; none blocks the current work, all are worth c
 - [ ] Uncommitted `ci/runner/*` changes in K1OS belong to another project's runner and wait for the owner's decision
 - [ ] TLS has no entropy source: `k1kc_entropy` seeds from the clock and the TSC, which is not secure randomness; a virtio-rng driver (or RDRAND where present) for a `rng` service
 - [ ] TLS cannot validate a certificate chain yet: K1K has no wall clock and no trust store, so `netget` pins the server key; a clock (RTC or NTP over `net`) and the CA bundle as a WARP package
-- [ ] One C program can use `net` at a time (the service keeps one client and one connection)
+- [x] `net` keeps per-client buffers and reply endpoints plus a pending `CONNECT`
+  queue so concurrent C programs (`netget`, `warpcheck`) serialize cleanly
+  without clobbering each other (one active TCP slot underneath for now)
 - [ ] The curl subset sends HTTP/1.0 requests, does not decode chunked bodies and does not validate TLS certificates (WARP's signed indexes and hashes carry the integrity); `CURLOPT_CAINFO` is ignored

@@ -38,6 +38,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "k1fs"
+version = "1.0.0-alpha.1"
+dependencies = [
+ "k1k-rt",
+]
+
+[[package]]
+name = "k1fscheck"
+version = "1.0.0-alpha.1"
+dependencies = [
+ "k1k-rt",
+]
+
+[[package]]
 name = "k1k-alloc"
 version = "1.0.0-alpha.1"
 

@@ -186,11 +186,17 @@ pub fn find_id(vendor: u16, device: u16) -> Option<PciDevice> {
 }
 
 pub fn find(class: u8, subclass: u8) -> Option<PciDevice> {
+    find_nth(class, subclass, 0)
+}
+
+/// Find the `nth` (0-indexed) PCI function with the given class and subclass.
+pub fn find_nth(class: u8, subclass: u8, nth: usize) -> Option<PciDevice> {
     DEVICES
         .get()?
         .iter()
         .copied()
-        .find(|d| d.class == class && d.subclass == subclass)
+        .filter(|d| d.class == class && d.subclass == subclass)
+        .nth(nth)
 }
 
 /// The first 256 bytes of a function's configuration space, for a driver that

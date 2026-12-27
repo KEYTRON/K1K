@@ -106,9 +106,15 @@
   `mkdir`/`unlink`/`rename` в libc с errno (EEXIST/ENOTDIR/ENOSPC), chello
   гоняет всё это в `make test`; create с контентом — k1kc_create, у сервиса
   нет open-for-write. Дальше: либо миграция данных, либо переход WARP на K1FS
-- [ ] K1FS: нативная crash-safe ФС K1OS (A/B superblocks, CoW-метаданные,
-  CRC, extent, UTF-8 каталоги) для store и atomic activation WARP; проект:
+- [x] K1FS plain (срезы 1–7): нативная crash-safe ФС K1OS (A/B superblocks,
+  CoW-метаданные, CRC32, extent, UTF-8 каталоги, FLUSH-барьер в NVMe/blkproto,
+  атомарный cross-directory rename, rmdir, живое освобождение блоков, хост-
+  регрессия с обрывом питания на каждой записи) и отдельный ring-3 сервис
+  `k1fs` поверх второго NVMe (`blk1`) с `blkproto::INFO`, `fsproto::LIST2`
+  (UTF-8) и `RMDIR`; проверяется `k1fscheck` и повторным монтированием
+  `mkfs-k1fs verify` после QEMU в `make test`; проект:
   [docs/K1FS.ru.md](docs/K1FS.ru.md)
+- [ ] K1FS срез 8: перевод store и атомарной активации WARP на нативный том K1FS
 - [ ] K1FS-CRYPT (только opt-in): DEK + Argon2id passphrase slots, позже
   ML-KEM recovery slots. Без hidden volumes, extraction/backdoor API и
   механизмов обхода разблокировки; включать лишь после независимого
@@ -148,5 +154,8 @@
 - [ ] Незакоммиченные правки `ci/runner/*` в K1OS относятся к раннеру другого проекта и ждут решения владельца
 - [ ] У TLS нет источника энтропии: `k1kc_entropy` берёт зерно из часов и TSC, это не стойкая случайность; драйвер virtio-rng (или RDRAND, где есть) и сервис `rng`
 - [ ] TLS пока не проверяет цепочку сертификатов: на K1K нет часов реального времени и хранилища доверенных корней, поэтому `netget` закрепляет ключ сервера; нужны часы (RTC или NTP через `net`) и пакет WARP с корневыми сертификатами
-- [ ] `net` одновременно использует одна программа на C (сервис держит одного клиента и одно соединение)
+- [x] `net` держит таблицу клиентов (свои буфер и reply-эндпоинт на задачу) и
+  очередь ожидающих `CONNECT`, так что несколько C-программ (`netget`,
+  `warpcheck`) работают параллельно без перетирания друг друга (внутри пока
+  один активный TCP-слот)
 - [ ] Подмножество curl шлёт запросы HTTP/1.0, не разбирает chunked-тела и не проверяет сертификаты TLS (целостность держат подписанные индексы и хэши WARP); `CURLOPT_CAINFO` игнорируется

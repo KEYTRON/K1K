@@ -13,15 +13,20 @@ ISO        = $(BUILD)/k1k.iso
 TEST_ISO   = $(BUILD)/k1k-test.iso
 TEST_CONF  = $(BUILD)/limine-test.conf
 DISK       = $(BUILD)/disk.img
+K1FS_DISK  = $(BUILD)/k1fs.img
 K1K_VERSION = $(shell sed -n 's/^version *= *"\(.*\)"/\1/p' kernel/Cargo.toml | head -1 | tr - .)
 export WARP_SRC WARP
 export WARP_NO_P2P=1
 DISK_MB   ?= 16
+K1FS_MB   ?= 8
 
-# Storage the ring-3 blk service drives: an NVMe controller with a raw image.
+# Storage the ring-3 blk services drive: NVMe 0 holds the FAT16 /SVC boot
+# volume, NVMe 1 holds the native crash-safe K1FS volume driven by blk1 + k1fs.
 QEMU_NET   = -netdev user,id=net0 -device virtio-net-pci,netdev=net0,disable-legacy=on
 QEMU_DISK  = -drive file=$(DISK),if=none,format=raw,id=nvme0 \
              -device nvme,drive=nvme0,serial=K1K-NVME-0001
+QEMU_K1FS  = -drive file=$(K1FS_DISK),if=none,format=raw,id=nvme1 \
+             -device nvme,drive=nvme1,serial=K1K-K1FS-0001
 
 ifeq ($(PROFILE),release)
   CARGO_PROFILE_FLAG = --release
@@ -31,7 +36,7 @@ else
   KERNEL_ELF = kernel/target/x86_64-unknown-none/debug/k1k
 endif
 
-.PHONY: libc bearssl test-libc test-fat all user kernel iso test-iso disk run run-bios run-uefi test test-shell test-heap clean distclean limine fmt clippy
+.PHONY: libc bearssl test-libc test-fat test-k1fs all user kernel iso test-iso disk k1fs-disk run run-bios run-uefi test test-shell test-heap clean distclean limine fmt clippy
 
 all: iso
 
@@ -160,7 +165,8 @@ DISK_SERVICES = \
 	chello:CHELLO.ELF:fs,console \
 	netget:NETGET.ELF:console,net \
 	warpcheck:WARPCHK.ELF:console,net \
-	fatwrite:FATWRITE.ELF:fs,console
+	fatwrite:FATWRITE.ELF:fs,console \
+	k1fscheck:K1FSCHK.ELF:k1fs,console
 
 $(DISK): user libc
 	@mkdir -p $(BUILD)
@@ -202,30 +208,45 @@ test-k1fs: $(K1FS_TEST)
 	dd if=/dev/zero of=$(BUILD)/k1fs-test.img bs=1M count=4 status=none
 	$(K1FS_TEST) $(BUILD)/k1fs-test.img
 
+MKFS_K1FS = $(BUILD)/mkfs-k1fs
+$(MKFS_K1FS): tools/mkfs-k1fs.rs user/svc/fs/src/k1fs.rs user/svc/fs/src/fat.rs
+	@mkdir -p $(BUILD)
+	rustc --edition=2024 -O $< -o $@
+
+$(K1FS_DISK): $(MKFS_K1FS)
+	@mkdir -p $(BUILD)
+	dd if=/dev/zero of=$(K1FS_DISK) bs=1M count=$(K1FS_MB) status=none
+	$(MKFS_K1FS) format $(K1FS_DISK)
+
+k1fs-disk: $(K1FS_DISK)
+
 run: run-bios
 
-run-bios: iso $(DISK)
-	qemu-system-x86_64 -M q35 -cdrom $(ISO) -boot d -serial stdio $(QEMU_DISK) $(QEMU_NET) $(QEMUFLAGS)
+run-bios: iso $(DISK) $(K1FS_DISK)
+	qemu-system-x86_64 -M q35 -cdrom $(ISO) -boot d -serial stdio $(QEMU_DISK) $(QEMU_K1FS) $(QEMU_NET) $(QEMUFLAGS)
 
-run-uefi: iso $(DISK)
+run-uefi: iso $(DISK) $(K1FS_DISK)
 	qemu-system-x86_64 -M q35 \
 		-drive if=pflash,unit=0,format=raw,file=/usr/share/edk2-ovmf/OVMF_CODE.fd,readonly=on \
-		-cdrom $(ISO) -serial stdio $(QEMU_DISK) $(QEMU_NET) $(QEMUFLAGS)
+		-cdrom $(ISO) -serial stdio $(QEMU_DISK) $(QEMU_K1FS) $(QEMU_NET) $(QEMUFLAGS)
 
 # Headless self-test: kernel boots with `autotest`, runs the services for a
 # few seconds and exits QEMU with status 33 (success) via isa-debug-exit.
 # The serial log must show fs mounting the disk, starting the manifest and
 # serving a real file read to a service that got no memory address of its own.
-test: test-iso $(DISK) test-fat test-k1fs
+test: test-iso $(DISK) $(K1FS_DISK) test-fat test-k1fs
 	@rm -f $(BUILD)/serial.log
 	@sh tools/http-fixture.sh start $(BUILD)
 	@timeout 90 qemu-system-x86_64 -M q35 -cdrom $(TEST_ISO) -boot d \
 		-display none -serial file:$(BUILD)/serial.log -no-reboot \
-		-device isa-debug-exit,iobase=0xf4,iosize=0x04 $(QEMU_DISK) $(QEMU_NET) $(QEMUFLAGS); \
+		-device isa-debug-exit,iobase=0xf4,iosize=0x04 $(QEMU_DISK) $(QEMU_K1FS) $(QEMU_NET) $(QEMUFLAGS); \
 	status=$$?; sh tools/http-fixture.sh stop $(BUILD); cat $(BUILD)/serial.log; echo "qemu exit: $$status"; \
 	test $$status -eq 33 \
 		&& grep -q 'fs\] mounted' $(BUILD)/serial.log \
 		&& grep -q 'blk flush: ok' $(BUILD)/serial.log \
+		&& grep -q 'k1fs\] mounted K1FS' $(BUILD)/serial.log \
+		&& grep -q 'k1fscheck: utf8/list2: ok' $(BUILD)/serial.log \
+		&& grep -q 'k1fscheck: cross-dir activate/rmdir: ok' $(BUILD)/serial.log \
 		&& grep -q 'notify\] notification semantics ok' $(BUILD)/serial.log \
 		&& grep -q 'revoke\] capability revocation ok' $(BUILD)/serial.log \
 		&& grep -q 'superv\] task [0-9]* lost [0-9]* capability slot' $(BUILD)/serial.log \
@@ -249,7 +270,8 @@ test: test-iso $(DISK) test-fat test-k1fs
 		&& grep -q 'fs\] serving files' $(BUILD)/serial.log \
 		&& grep -q 'hello\] /SVC holds' $(BUILD)/serial.log \
 		&& grep -q 'hello\] /README.TXT:' $(BUILD)/serial.log \
-		&& $(FAT_TEST) $(DISK) verify-write
+		&& $(FAT_TEST) $(DISK) verify-write \
+		&& $(MKFS_K1FS) verify $(K1FS_DISK)
 
 # The shell, typed to through the emulated keyboard: kbd (ring 3) decodes the
 # keys and sends them to sh, which answers on the console. Needs socat.
@@ -264,7 +286,7 @@ test-shell: iso $(DISK)
 # TCG emulates neither faithfully — it refuses to claim an invariant TSC at all,
 # and its HPET answers every register with the same constant — so the paths that
 # matter are only exercised here. Skipped, not failed, where KVM is missing.
-test-kvm: test-iso $(DISK)
+test-kvm: test-iso $(DISK) $(K1FS_DISK)
 	@if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then \
 		echo "kvm not available; skipping the hardware-clock test"; exit 0; \
 	fi; \
@@ -273,7 +295,7 @@ test-kvm: test-iso $(DISK)
 	timeout 90 qemu-system-x86_64 -M q35 -accel kvm -cpu host,+invtsc,+rdtscp \
 		-cdrom $(TEST_ISO) -boot d \
 		-display none -serial file:$(BUILD)/serial-kvm.log -no-reboot \
-		-device isa-debug-exit,iobase=0xf4,iosize=0x04 $(QEMU_DISK) $(QEMU_NET) -m 512M -smp 4; \
+		-device isa-debug-exit,iobase=0xf4,iosize=0x04 $(QEMU_DISK) $(QEMU_K1FS) $(QEMU_NET) -m 512M -smp 4; \
 	status=$$?; sh tools/http-fixture.sh stop $(BUILD); cat $(BUILD)/serial-kvm.log; echo "qemu exit: $$status"; \
 	test $$status -eq 33 \
 		&& grep -q 'clock\] TSC [0-9]* MHz' $(BUILD)/serial-kvm.log \
@@ -304,8 +326,8 @@ clean:
 	cd user && cargo clean
 	rm -rf $(BUILD)
 
-# The disk image embeds service binaries; rebuild it when they change.
-.PHONY: $(DISK)
+# The disk images embed/verify service state; rebuild them on each run.
+.PHONY: $(DISK) $(K1FS_DISK)
 
 distclean: clean
 	rm -rf $(LIMINE)

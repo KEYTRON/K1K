@@ -86,6 +86,7 @@ static NOTIFY: &[u8] = image!("notify");
 static REVOKE: &[u8] = image!("revoke");
 static BLK: &[u8] = image!("blk");
 static NET: &[u8] = image!("net");
+static K1FS: &[u8] = image!("k1fs");
 static FS: &[u8] = image!("fs");
 
 pub fn register(spec: ServiceSpec) -> Option<usize> {
@@ -222,39 +223,89 @@ pub fn init_builtin() {
         klog!("superv", "no virtio-net device found; no 'net' service");
     }
 
+    // Optional second NVMe controller: drives the native K1FS data volume via a
+    // dedicated ring-3 `blk1` instance and a `k1fs` service that holds ONLY the
+    // block capability and its own request endpoint — zero kernel FS code.
+    let (k1fs_serve, k1fs_call) = Endpoint::new_pair();
+    let has_k1fs = if let Some(nvme1) = pci::find_nth(0x01, 0x08, 1) {
+        pci::enable(&nvme1);
+        let blk1_req = Endpoint::new();
+        klog!(
+            "superv",
+            "nvme {:02x}:{:02x}.{} handed to service 'blk1' (K1FS volume)",
+            nvme1.bus,
+            nvme1.slot,
+            nvme1.func
+        );
+        register(ServiceSpec {
+            name: "blk1",
+            image: BLK,
+            grants: alloc::vec![
+                Grant {
+                    object: Object::Device(Arc::new(DeviceObject { pci: nvme1 })),
+                    rights: Rights::MAP_READ.union(Rights::MAP_WRITE),
+                },
+                Grant::endpoint(&blk1_req, Rights::RECV),
+            ],
+            dynamic: false,
+            args: b"",
+        });
+        register(ServiceSpec {
+            name: "k1fs",
+            image: K1FS,
+            grants: alloc::vec![
+                Grant::endpoint(&blk1_req, Rights::SEND),
+                Grant::endpoint(&k1fs_serve, Rights::RECV),
+            ],
+            dynamic: false,
+            args: b"",
+        });
+        true
+    } else {
+        klog!("superv", "no second NVMe controller; no 'k1fs' service");
+        false
+    };
+
     // File system + init: slot 0 = blk requests, slot 1 = spawn authority,
     // slot 2 = the file service's receiving half, slot 3 = the half it hands
     // out so a service can call the file service, slot 4 = the keys, slot 5 =
-    // the console.
+    // the console, slot 6 = net, slot 7 = k1fs (when a second NVMe is attached).
     //
     // The two halves are separate objects linked to each other, which is what
     // makes the handout work: `fs` may only receive, a client may only send, and
     // no rights have to be widened to pass authority along. `fs` is init, so the
     // manifest on disk decides which of its capabilities it may delegate.
     let (fs_serve, fs_call) = Endpoint::new_pair();
+    let mut fs_grants = alloc::vec![
+        Grant::endpoint(&blk_req, Rights::SEND),
+        Grant {
+            object: Object::Control,
+            rights: Rights::SPAWN.union(Rights::GRANT),
+        },
+        Grant::endpoint(&fs_serve, Rights::RECV),
+        Grant::endpoint(&fs_call, Rights::SEND.union(Rights::GRANT)),
+        // Slot 4 = the keys, slot 5 = the console: the shell's terminal, if
+        // the manifest says so.
+        Grant::endpoint(&tty_rx, Rights::RECV.union(Rights::GRANT)),
+        Grant {
+            object: Object::Console,
+            rights: Rights::MAP_WRITE.union(Rights::GRANT),
+        },
+        // Slot 6 = the network service's request endpoint, for `net` in a manifest.
+        Grant::endpoint(&net_req, Rights::SEND.union(Rights::GRANT)),
+    ];
+    if has_k1fs {
+        fs_grants.push(Grant::endpoint(
+            &k1fs_call,
+            Rights::SEND.union(Rights::GRANT),
+        ));
+    }
     register(ServiceSpec {
         name: "fs",
         image: FS,
-        grants: alloc::vec![
-            Grant::endpoint(&blk_req, Rights::SEND),
-            Grant {
-                object: Object::Control,
-                rights: Rights::SPAWN.union(Rights::GRANT),
-            },
-            Grant::endpoint(&fs_serve, Rights::RECV),
-            Grant::endpoint(&fs_call, Rights::SEND.union(Rights::GRANT)),
-            // Slot 4 = the keys, slot 5 = the console: the shell's terminal, if
-            // the manifest says so.
-            Grant::endpoint(&tty_rx, Rights::RECV.union(Rights::GRANT)),
-            Grant {
-                object: Object::Console,
-                rights: Rights::MAP_WRITE.union(Rights::GRANT),
-            },
-            // Slot 6 = the network service's request endpoint, for `net` in a manifest.
-            Grant::endpoint(&net_req, Rights::SEND.union(Rights::GRANT)),
-        ],
+        grants: fs_grants,
         dynamic: false,
-        args: b"",
+        args: if has_k1fs { b"k1fs=1" } else { b"" },
     });
 
     register(ServiceSpec {

@@ -12,7 +12,9 @@ members = [
     "svc/blk",
     "svc/net",
     "svc/fs",
+    "svc/k1fs",
     "svc/fatwrite",
+    "svc/k1fscheck",
     "svc/sh",
     "libc-sys",
 ]

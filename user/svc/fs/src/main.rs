@@ -39,6 +39,7 @@ pub const CALL: Cap = Cap(3);
 pub const TTY: Cap = Cap(4);
 pub const CONSOLE: Cap = Cap(5);
 pub const NET: Cap = Cap(6);
+pub const K1FS: Cap = Cap(7);
 
 /// Manifest to read, relative to the volume root.
 const MANIFEST: &str = "/SVC/MANIFEST.TXT";
@@ -322,6 +323,8 @@ fn named_grant(name: &str) -> Option<Grant> {
         "tty" => Some(Grant::with(TTY, rights::RECV)),
         "console" => Some(Grant::with(CONSOLE, rights::MAP_WRITE)),
         "net" => Some(Grant::with(NET, rights::SEND)),
+        // Native crash-safe K1FS volume (present when a second NVMe is attached).
+        "k1fs" => (k1k_rt::arg("k1fs") == Some("1")).then(|| Grant::with(K1FS, rights::SEND)),
         // Start further services.
         "control" => Some(Grant::full(CONTROL)),
         _ => None,

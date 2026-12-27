@@ -1,6 +1,7 @@
 //! Client side of the [`crate::fsproto`] protocol: a service's handle on the
 //! file server.
 
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::fsproto::*;
@@ -20,6 +21,14 @@ const CREATE_DATA_OFF: usize = DATA_OFF + MAX_PATH + 8;
 fn step(what: &str, e: Error) -> Error {
     log!("file client: cannot {}: {:?}", what, e);
     e
+}
+
+/// One entry returned by [`FileClient::list_utf8`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Utf8DirEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
 }
 
 /// An open file on the server. Handles are small integers owned by the server,
@@ -297,6 +306,75 @@ impl FileClient {
             return Err(r[0]);
         }
         Ok(())
+    }
+
+    /// Remove one empty directory. The error is the fsproto status
+    /// ([`NOENT`], [`NOTDIR`], [`NOTEMPTY`], [`INVAL`]).
+    pub fn rmdir(&self, path: &str) -> core::result::Result<(), u64> {
+        let off = self.put_path(path).map_err(|_| INVAL)?;
+        let r = self
+            .request(RMDIR, &[off, path.len() as u64], 0)
+            .map_err(|_| NOCONN)?;
+        if r[0] != OK {
+            return Err(r[0]);
+        }
+        Ok(())
+    }
+
+    /// List a directory with full UTF-8 names ([`LIST2`]). Works on K1FS
+    /// (native UTF-8 names up to 255 bytes) and FAT16 (projected 8.3 names).
+    pub fn list_utf8(&self, path: &str) -> core::result::Result<Vec<Utf8DirEntry>, u64> {
+        let path_off = self.put_path(path).map_err(|_| INVAL)?;
+        let rec_off = CREATE_DATA_OFF;
+        if rec_off >= self.len {
+            return Err(NOSPC);
+        }
+        let avail = self.len - rec_off;
+        let r = self
+            .request(
+                LIST2,
+                &[path_off, path.len() as u64, rec_off as u64, avail as u64],
+                avail,
+            )
+            .map_err(|_| NOCONN)?;
+        if r[0] != OK {
+            return Err(r[0]);
+        }
+        let count = r[1] as usize;
+        let used = (r[2] as usize).min(avail);
+        let buf = unsafe { view(self.base, self.len) };
+        let mut out = Vec::with_capacity(count);
+        let mut pos = 0usize;
+        while pos + UTF8_DIR_HDR <= used && out.len() < count {
+            let base = rec_off + pos;
+            let name_len = u16::from_le_bytes([buf[base], buf[base + 1]]) as usize;
+            let kind = buf[base + 2];
+            let rec_len =
+                u32::from_le_bytes([buf[base + 4], buf[base + 5], buf[base + 6], buf[base + 7]])
+                    as usize;
+            let size = u64::from_le_bytes([
+                buf[base + 8],
+                buf[base + 9],
+                buf[base + 10],
+                buf[base + 11],
+                buf[base + 12],
+                buf[base + 13],
+                buf[base + 14],
+                buf[base + 15],
+            ]);
+            if rec_len < UTF8_DIR_HDR || pos + rec_len > used || UTF8_DIR_HDR + name_len > rec_len {
+                break;
+            }
+            let name_bytes = &buf[base + UTF8_DIR_HDR..base + UTF8_DIR_HDR + name_len];
+            let name = core::str::from_utf8(name_bytes).unwrap_or("?").into();
+            out.push(Utf8DirEntry {
+                name,
+                is_dir: kind == 2,
+                size,
+            });
+            pos += rec_len;
+        }
+        Ok(out)
     }
 
     /// List a directory into `out`, returning how many entries were written.

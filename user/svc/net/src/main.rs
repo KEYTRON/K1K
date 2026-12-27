@@ -140,14 +140,60 @@ fn reply(to: Option<Cap>, status: u64, value: u64) {
     }
 }
 
-/// Answer ARP and ping, and serve the one client's TCP requests. Requests are
-/// handled start to finish (connect, send and recv wait on the network inside
-/// the handler), so there is a single connection and a single client for now.
+#[derive(Clone, Copy)]
+struct NetClient {
+    task: u64,
+    buf: Option<(*mut u8, usize)>,
+    reply_to: Option<Cap>,
+}
+
+const MAX_CLIENTS: usize = 8;
+
+fn client_slot(clients: &mut [Option<NetClient>; MAX_CLIENTS], task: u64) -> Option<usize> {
+    if let Some(i) = clients
+        .iter()
+        .position(|c| c.is_some_and(|c| c.task == task))
+    {
+        return Some(i);
+    }
+    if let Some(i) = clients.iter().position(|c| c.is_none()) {
+        clients[i] = Some(NetClient {
+            task,
+            buf: None,
+            reply_to: None,
+        });
+        return Some(i);
+    }
+    None
+}
+
+fn client_reply(clients: &[Option<NetClient>; MAX_CLIENTS], task: u64) -> Option<Cap> {
+    clients
+        .iter()
+        .flatten()
+        .find(|c| c.task == task)
+        .and_then(|c| c.reply_to)
+}
+
+fn client_buf(clients: &[Option<NetClient>; MAX_CLIENTS], task: u64) -> Option<(*mut u8, usize)> {
+    clients
+        .iter()
+        .flatten()
+        .find(|c| c.task == task)
+        .and_then(|c| c.buf)
+}
+
+/// Answer ARP and ping, and serve TCP/DNS requests for multiple clients.
+/// Each client keeps its own buffer and reply endpoint so concurrent services
+/// (e.g. `netget` and `warpcheck`) never clobber one another; because there is
+/// one underlying TCP slot for now, a second `CONNECT` waits in `pending`
+/// until the current owner sends `CLOSE`.
 fn serve(net: &mut Stack, dns_server: stack::Ip) -> ! {
     use netproto as p;
     let mut tcp = Tcp::new();
-    let mut buf: Option<(*mut u8, usize)> = None;
-    let mut reply_to: Option<Cap> = None;
+    let mut clients: [Option<NetClient>; MAX_CLIENTS] = [None; MAX_CLIENTS];
+    let mut tcp_owner: Option<u64> = None;
+    let mut pending: [Option<(u64, u32, u16)>; MAX_CLIENTS] = [None; MAX_CLIENTS];
     log!("up; answering ARP and ping, serving TCP requests");
     loop {
         tcp.pump(net);
@@ -155,31 +201,64 @@ fn serve(net: &mut Stack, dns_server: stack::Ip) -> ! {
             sleep_ms(1);
             continue;
         };
+        let sender = m.sender as u64;
         let (op, arg) = (m.words[0] & 0xFFFF_FFFF, m.words[0] >> 32);
         match op {
             p::REGISTER_BUF => match m.cap.map(|c| mem_map(c, true)) {
-                Some(Ok(ptr)) => buf = Some((ptr, arg as usize * 4096)),
+                Some(Ok(ptr)) => {
+                    if let Some(idx) = client_slot(&mut clients, sender) {
+                        if let Some(c) = clients[idx].as_mut() {
+                            c.buf = Some((ptr, arg as usize * 4096));
+                        }
+                    }
+                }
                 other => log!("cannot map the client buffer: {:?}", other),
             },
-            p::SET_REPLY => reply_to = m.cap,
+            p::SET_REPLY => {
+                if let Some(idx) = client_slot(&mut clients, sender) {
+                    if let Some(c) = clients[idx].as_mut() {
+                        c.reply_to = m.cap;
+                    }
+                }
+            }
             p::CONNECT => {
-                let ip = (m.words[1] as u32).to_be_bytes();
-                let status = match tcp.connect(net, ip, m.words[2] as u16) {
-                    Ok(()) => p::STATUS_OK,
+                let ip_u32 = m.words[1] as u32;
+                let port = m.words[2] as u16;
+                if let Some(owner) = tcp_owner
+                    && owner != sender
+                {
+                    if let Some(slot) = pending.iter_mut().find(|s| s.is_none()) {
+                        *slot = Some((sender, ip_u32, port));
+                    } else {
+                        reply(client_reply(&clients, sender), p::STATUS_ERR, 0);
+                    }
+                    continue;
+                }
+                let ip = ip_u32.to_be_bytes();
+                let status = match tcp.connect(net, ip, port) {
+                    Ok(()) => {
+                        tcp_owner = Some(sender);
+                        p::STATUS_OK
+                    }
                     Err(Fail::Refused) => p::STATUS_REFUSED,
                     Err(Fail::Timeout) => p::STATUS_TIMEOUT,
                     Err(Fail::Closed) => p::STATUS_ERR,
                 };
-                reply(reply_to, status, 0);
+                reply(client_reply(&clients, sender), status, 0);
             }
             p::SEND | p::RECV => {
+                let reply_to = client_reply(&clients, sender);
+                if tcp_owner != Some(sender) {
+                    reply(reply_to, p::STATUS_ERR, 0);
+                    continue;
+                }
                 let (off, len) = (m.words[1] as usize, m.words[2] as usize);
-                let Some((ptr, size)) = buf.filter(|(_, size)| off.saturating_add(len) <= *size)
+                let Some((ptr, _)) = client_buf(&clients, sender)
+                    .filter(|(_, size)| off.saturating_add(len) <= *size)
                 else {
                     reply(reply_to, p::STATUS_ERR, 0);
                     continue;
                 };
-                let _ = size;
                 let area = unsafe { core::slice::from_raw_parts_mut(ptr.add(off), len) };
                 let result = if op == p::SEND {
                     tcp.send(net, area)
@@ -193,8 +272,9 @@ fn serve(net: &mut Stack, dns_server: stack::Ip) -> ! {
                 }
             }
             p::RESOLVE => {
+                let reply_to = client_reply(&clients, sender);
                 let (off, len) = (m.words[1] as usize, m.words[2] as usize);
-                let name = buf
+                let name = client_buf(&clients, sender)
                     .filter(|(_, size)| off.saturating_add(len) <= *size && len <= 253)
                     .and_then(|(ptr, _)| {
                         let bytes = unsafe { core::slice::from_raw_parts(ptr.add(off), len) };
@@ -206,8 +286,33 @@ fn serve(net: &mut Stack, dns_server: stack::Ip) -> ! {
                 }
             }
             p::CLOSE => {
-                tcp.close(net);
+                let reply_to = client_reply(&clients, sender);
+                if tcp_owner == Some(sender) {
+                    tcp.close(net);
+                    tcp_owner = None;
+                }
                 reply(reply_to, p::STATUS_OK, 0);
+                // Hand the freed TCP slot to the next waiting client, if any.
+                if tcp_owner.is_none() {
+                    for slot in pending.iter_mut() {
+                        let Some((waiter, ip_u32, port)) = slot.take() else {
+                            continue;
+                        };
+                        let status = match tcp.connect(net, ip_u32.to_be_bytes(), port) {
+                            Ok(()) => {
+                                tcp_owner = Some(waiter);
+                                p::STATUS_OK
+                            }
+                            Err(Fail::Refused) => p::STATUS_REFUSED,
+                            Err(Fail::Timeout) => p::STATUS_TIMEOUT,
+                            Err(Fail::Closed) => p::STATUS_ERR,
+                        };
+                        reply(client_reply(&clients, waiter), status, 0);
+                        if tcp_owner.is_some() {
+                            break;
+                        }
+                    }
+                }
             }
             other => log!("unknown request {} from task {}", other, m.sender),
         }

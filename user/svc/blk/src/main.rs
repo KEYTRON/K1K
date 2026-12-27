@@ -180,6 +180,10 @@ fn main() -> ! {
                 };
                 let _ = send(reply, status, 0, dev.block_size as u64);
             }
+            proto::INFO => {
+                let Some(reply) = client.reply else { continue };
+                let _ = send(reply, proto::STATUS_OK, dev.blocks, dev.block_size as u64);
+            }
             other => log!("unknown request {} from task {}", other, m.sender),
         }
     }

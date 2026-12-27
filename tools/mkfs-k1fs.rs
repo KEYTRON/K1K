@@ -1,0 +1,135 @@
+// Host utility to format and post-boot verify a K1FS disk image using the
+// exact same K1FS implementation that runs in ring 3 (`user/svc/fs/src/k1fs.rs`).
+//
+// Usage:
+//   mkfs-k1fs format <k1fs.img>
+//   mkfs-k1fs verify <k1fs.img>
+extern crate alloc;
+
+#[allow(dead_code)]
+#[path = "../user/svc/fs/src/fat.rs"]
+mod fat;
+#[allow(dead_code)]
+#[path = "../user/svc/fs/src/k1fs.rs"]
+mod k1fs;
+
+use std::env;
+use std::fs::OpenOptions;
+use std::io::{Read, Seek, SeekFrom, Write};
+
+use k1fs::{BLOCK, K1fs, K1fsErr};
+
+struct Disk(std::fs::File);
+
+impl fat::BlockDevice for Disk {
+    fn read(&mut self, lba: u64, count: usize, out: &mut [u8]) -> Result<(), ()> {
+        let bytes = count.checked_mul(512).ok_or(())?;
+        if out.len() < bytes {
+            return Err(());
+        }
+        self.0
+            .seek(SeekFrom::Start(lba.checked_mul(512).ok_or(())?))
+            .map_err(|_| ())?;
+        self.0.read_exact(&mut out[..bytes]).map_err(|_| ())
+    }
+
+    fn write(&mut self, lba: u64, count: usize, data: &[u8]) -> Result<(), ()> {
+        let bytes = count.checked_mul(512).ok_or(())?;
+        if data.len() < bytes {
+            return Err(());
+        }
+        self.0
+            .seek(SeekFrom::Start(lba.checked_mul(512).ok_or(())?))
+            .map_err(|_| ())?;
+        self.0.write_all(&data[..bytes]).map_err(|_| ())?;
+        self.0.flush().map_err(|_| ())
+    }
+
+    fn flush(&mut self) -> Result<(), ()> {
+        self.0.sync_data().map_err(|_| ())
+    }
+}
+
+fn expected_payload() -> Vec<u8> {
+    let mut buf = vec![0u8; 9000];
+    for (i, b) in buf.iter_mut().enumerate() {
+        *b = ((i * 37 + 13) & 0xff) as u8;
+    }
+    buf
+}
+
+fn main() {
+    let cmd = env::args()
+        .nth(1)
+        .expect("usage: mkfs-k1fs <format|verify> <img.bin>");
+    let path = env::args()
+        .nth(2)
+        .expect("usage: mkfs-k1fs <format|verify> <img.bin>");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .expect("open k1fs image");
+    let blocks = file.metadata().expect("stat").len() / BLOCK as u64;
+    let mut disk = Disk(file);
+
+    match cmd.as_str() {
+        "format" => {
+            K1fs::mkfs(&mut disk, blocks).expect("k1fs mkfs");
+            let mut fs = K1fs::mount(&mut disk, blocks).expect("k1fs mount");
+            fs.init_root(&mut disk).expect("k1fs init_root");
+            fs.create_file(
+                &mut disk,
+                "/README.k1fs",
+                b"K1FS v1 native crash-safe volume for K1K/K1OS\n",
+            )
+            .expect("create /README.k1fs");
+            println!(
+                "mkfs-k1fs: formatted {} ({} blocks, gen {}, {} free)",
+                path,
+                fs.sb.total_blocks,
+                fs.sb.generation,
+                fs.free_count()
+            );
+        }
+        "verify" => {
+            let fs = K1fs::mount(&mut disk, blocks).expect("remount k1fs after QEMU");
+            assert!(
+                fs.sb.generation > 3,
+                "expected committed mutations from guest, got gen {}",
+                fs.sb.generation
+            );
+            let readme = fs
+                .lookup(&mut disk, "/README.k1fs")
+                .expect("/README.k1fs must survive");
+            let mut rbuf = vec![0u8; readme.size as usize];
+            fs.read_file(&mut disk, &readme, 0, &mut rbuf)
+                .expect("read /README.k1fs");
+            assert!(rbuf.starts_with(b"K1FS v1"));
+
+            let pkg = fs
+                .lookup(&mut disk, "/warp/active/k1k-demo-пакет.bin")
+                .expect("activated UTF-8 package must survive remount");
+            let want = expected_payload();
+            assert_eq!(pkg.size, want.len() as u64);
+            let mut got = vec![0u8; want.len()];
+            let n = fs
+                .read_file(&mut disk, &pkg, 0, &mut got)
+                .expect("read activated package");
+            assert_eq!(n, want.len());
+            assert_eq!(got, want, "persisted extent payload mismatch");
+
+            assert!(
+                matches!(fs.lookup(&mut disk, "/warp/stage"), Err(K1fsErr::NoEnt)),
+                "/warp/stage must stay removed after rmdir"
+            );
+            println!(
+                "mkfs-k1fs: verify: ok (slot {}, gen {}, {} free blocks)",
+                fs.slot as char,
+                fs.sb.generation,
+                fs.free_count()
+            );
+        }
+        other => panic!("unknown command: {other}"),
+    }
+}
