@@ -94,6 +94,111 @@ pub static SCHED: Mutex<Scheduler> = Mutex::new(Scheduler {
 /// Task that reaps dead tasks and restarts supervised services.
 static SUPERVISOR: AtomicU32 = AtomicU32::new(NO_TASK);
 
+/// Exit codes of finished tasks, kept after the task table entry is reaped so
+/// `SYS_WAIT` can still collect them. A fixed ring: no allocation under the
+/// lock, and the lock is a strict leaf (never held across another lock).
+const EXIT_RING_SIZE: usize = 64;
+
+struct ExitRing {
+    entries: [(TaskId, i64); EXIT_RING_SIZE],
+    head: usize,
+    count: usize,
+}
+
+static EXIT_RING: Mutex<ExitRing> = Mutex::new(ExitRing {
+    entries: [(0, 0); EXIT_RING_SIZE],
+    head: 0,
+    count: 0,
+});
+
+/// Record a task's exit code in the ring, overwriting the oldest entry when
+/// full. Called from `exit_current` with interrupts already disabled.
+fn record_exit(id: TaskId, code: i64) {
+    let mut ring = EXIT_RING.lock();
+    let head = ring.head;
+    ring.entries[head] = (id, code);
+    ring.head = (head + 1) % EXIT_RING_SIZE;
+    if ring.count < EXIT_RING_SIZE {
+        ring.count += 1;
+    }
+}
+
+/// The exit code of a finished task, from the ring buffer or from a Dead task
+/// still waiting in the table to be reaped. `None` when the task has not
+/// finished (or never existed).
+pub fn try_exit_code(id: TaskId) -> Option<i64> {
+    {
+        let ring = EXIT_RING.lock();
+        for i in 0..ring.count {
+            let idx = (ring.head + EXIT_RING_SIZE - ring.count + i) % EXIT_RING_SIZE;
+            if ring.entries[idx].0 == id {
+                return Some(ring.entries[idx].1);
+            }
+        }
+    }
+    table(|s| {
+        s.tasks.get(&id).and_then(|t| {
+            if t.state() == State::Dead {
+                t.exit_code
+            } else {
+                None
+            }
+        })
+    })
+}
+
+/// Whether a task exists in the table and is not Dead.
+pub fn is_alive(id: TaskId) -> bool {
+    table(|s| s.tasks.get(&id).is_some_and(|t| t.state() != State::Dead))
+}
+
+/// If the current task has been killed by `SYS_KILL`, exit with the recorded
+/// code. Returns normally when the task has not been killed.
+///
+/// The fast path reads the atomic flag through the per-CPU current pointer
+/// without the table lock; only a killed task takes the lock to read its code.
+pub fn exit_if_killed() {
+    let t = running();
+    if !t.killed.load(Ordering::Acquire) {
+        return;
+    }
+    let code = with_current(|t| t.exit_code.unwrap_or(-9));
+    exit_current(code);
+}
+
+/// Mark a user task as killed with `exit_code`, waking it when it is sleeping
+/// or blocked so it notices at its next safe point. The caller has already
+/// verified `Control` authority and that the target is not self.
+///
+/// Returns `Ok(wake_needed)` when the kill was recorded, `Err(EPERM)` for a
+/// kernel or idle task, `Err(EINVAL)` when no such live task exists. The
+/// error codes match `syscall::EPERM` / `syscall::EINVAL`.
+pub fn kill_user_task(id: TaskId, exit_code: i64) -> Result<bool, i64> {
+    const EPERM: i64 = -1;
+    const EINVAL: i64 = -4;
+    let me = current_id();
+    let mut wake_needed = false;
+    let result = table(|s| {
+        let Some(t) = s.tasks.get_mut(&id) else {
+            return Err(EINVAL);
+        };
+        if t.id == me || !t.is_user() || t.is_idle {
+            return Err(EPERM);
+        }
+        if t.state() == State::Dead {
+            return Err(EINVAL);
+        }
+        t.killed.store(true, Ordering::Release);
+        t.exit_code = Some(exit_code);
+        wake_needed = matches!(t.state(), State::Blocked | State::Sleeping);
+        Ok(wake_needed)
+    });
+    if let Ok(true) = result {
+        wake(id);
+    }
+    result
+}
+
 pub fn current_id() -> TaskId {
     percpu::get().current
 }
@@ -323,6 +428,9 @@ pub static PREEMPT_FROM_USER: AtomicU64 = AtomicU64::new(0);
 /// its `swapgs; pop…; iretq` sequence.
 pub fn preempt_from_user() {
     PREEMPT_FROM_USER.fetch_add(1, Ordering::Relaxed);
+    // A task killed while running user code notices here, at the trap return
+    // path, before `iretq` would take it back to ring 3.
+    exit_if_killed();
     schedule();
 }
 
@@ -768,6 +876,9 @@ pub fn sleep_ms(ms: u64) {
         percpu::get().sleepers.lock().push((me, until));
         schedule();
     });
+    // A task woken by `SYS_KILL` (rather than by the timeout) notices here,
+    // before the syscall handler returns to user mode.
+    exit_if_killed();
 }
 
 /// Mark the current task blocked. Interrupts must already be disabled; the
@@ -871,6 +982,7 @@ fn kick_idle_cpu(cpu: u32) {
 pub fn exit_current(code: i64) -> ! {
     interrupts::disable();
     let id = current_id();
+    record_exit(id, code);
     {
         let mut s = SCHED.lock();
         if let Some(t) = s.tasks.get_mut(&id) {

@@ -1,6 +1,6 @@
 use alloc::boxed::Box;
 use alloc::vec;
-use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use spin::Mutex;
 
 use crate::arch::x86_64::context;
@@ -41,6 +41,11 @@ pub struct Task {
     pub caps: CapTable,
     pub sleep_until: u64,
     pub exit_code: Option<i64>,
+    /// Set by `SYS_KILL` on another CPU: the task checks this at its next safe
+    /// point (syscall entry/exit, trap return, wake from sleep) and exits with
+    /// `exit_code`. Atomic so the killer never takes the table lock to set it
+    /// and the target never takes it to read it on the fast path.
+    pub killed: AtomicBool,
     quantum_left: AtomicU32,
     /// Message slot for IPC: filled by a sender while we are blocked in recv.
     pub ipc_inbox: Option<crate::ipc::Message>,
@@ -191,6 +196,7 @@ impl Task {
             caps: CapTable::new(),
             sleep_until: 0,
             exit_code: None,
+            killed: AtomicBool::new(false),
             quantum_left: AtomicU32::new(0),
             ipc_inbox: None,
             service: None,
@@ -223,6 +229,7 @@ impl Task {
             caps: CapTable::new(),
             sleep_until: 0,
             exit_code: None,
+            killed: AtomicBool::new(false),
             quantum_left: AtomicU32::new(0),
             ipc_inbox: None,
             service: None,

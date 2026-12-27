@@ -180,4 +180,24 @@ else
     echo "ok: K1FS checks skipped (set K1FS_DISK to enable them)"
 fi
 
+# --- run / runbg / kill: starting and stopping programs from the shell ---
+run_cmd "run /SVC/CHELLO.ELF"
+expect_new 'chello: done' "run /SVC/CHELLO.ELF did not print chello: done"
+expect_new 'exited with 0' "run /SVC/CHELLO.ELF did not report exit code 0"
+echo "ok: run starts a program and waits for its exit code"
+
+run_cmd "runbg /SVC/HELLO.ELF"
+expect_new 'started hello as pid' "runbg did not report the new pid"
+BG_PID=$(new_log | grep -oE 'started hello as pid [0-9]+' | grep -oE '[0-9]+$' | head -1)
+if [ -z "$BG_PID" ]; then
+    fail "could not extract pid from runbg output"
+fi
+run_cmd "ps"
+if ! new_log | grep -qE "^$BG_PID "; then
+    fail "ps did not list the background task (pid $BG_PID)"
+fi
+run_cmd "kill $BG_PID"
+expect_new "killed pid $BG_PID" "kill $BG_PID did not confirm"
+echo "ok: runbg, ps, and kill manage a background program"
+
 echo "shell-test: all passed"

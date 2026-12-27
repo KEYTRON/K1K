@@ -182,7 +182,7 @@ test-libc:
 DISK_SERVICES = \
 	hello:HELLO.ELF:fs \
 	flaky:FLAKY.EOF:- \
-	sh:SH.ELF:fs,?k1fs,?net,tty,console \
+	sh:SH.ELF:fs,?k1fs,?net,tty,console,control \
 	chello:CHELLO.ELF:fs,console \
 	k1srv:K1SRV.ELF:net,?k1fs,console \
 	netget:NETGET.ELF:console,net \

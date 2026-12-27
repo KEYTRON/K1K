@@ -69,6 +69,10 @@ pub struct ServiceState {
     pub task: Option<sched::task::TaskId>,
     pub restarts: u32,
     pub last_exit: Option<i64>,
+    /// A oneshot service is never restarted by the supervisor, whatever its
+    /// exit code: it ran once and that is the end of it. Set when the launch
+    /// arguments contain `oneshot=1`.
+    pub oneshot: bool,
 }
 
 pub static SERVICES: Mutex<Vec<ServiceState>> = Mutex::new(Vec::new());
@@ -94,13 +98,23 @@ pub fn register(spec: ServiceSpec) -> Option<usize> {
     if s.len() >= MAX_SERVICES {
         return None;
     }
+    let oneshot = args_contain_oneshot(spec.args);
     s.push(ServiceState {
         spec,
         task: None,
         restarts: 0,
         last_exit: None,
+        oneshot,
     });
     Some(s.len() - 1)
+}
+
+/// Whether the launch arguments ask for a oneshot service: a `oneshot=1` line.
+fn args_contain_oneshot(args: &[u8]) -> bool {
+    let Ok(text) = core::str::from_utf8(args) else {
+        return false;
+    };
+    text.lines().any(|l| l.trim() == "oneshot=1")
 }
 
 /// Register the embedded services and wire their capabilities.
@@ -540,6 +554,25 @@ pub extern "C" fn supervisor_main(_: u64) {
                 continue;
             };
 
+            // A oneshot service is never restarted, whatever its exit code:
+            // it ran once and that is the end of it.
+            let oneshot = {
+                let s = SERVICES.lock();
+                s[idx].oneshot
+            };
+            if oneshot {
+                let mut s = SERVICES.lock();
+                s[idx].task = None;
+                s[idx].last_exit = Some(code);
+                klog!(
+                    "superv",
+                    "oneshot service '{}' finished (code {}), not restarting",
+                    name,
+                    code
+                );
+                continue;
+            }
+
             if code == 0 {
                 let mut s = SERVICES.lock();
                 s[idx].task = None;
@@ -637,13 +670,14 @@ pub fn dump() {
             .unwrap_or((0, 0, 0, false));
         klog!(
             "superv",
-            "  {:<8} task={:<4} caps={} live/{} free/{} revoked{} restarts={} last_exit={:?}{}",
+            "  {:<8} task={:<4} caps={} live/{} free/{} revoked{}{} restarts={} last_exit={:?}{}",
             st.spec.name,
             st.task.map(|t| t as i64).unwrap_or(-1),
             live,
             free,
             revoked,
             if ctl { ", Control" } else { "" },
+            if st.oneshot { ", oneshot" } else { "" },
             st.restarts,
             st.last_exit,
             if st.spec.dynamic { " (from disk)" } else { "" }

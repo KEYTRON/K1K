@@ -46,6 +46,8 @@ pub const SYS_DEV_CONFIG: u64 = 29;
 pub const SYS_CLOCK_REALTIME: u64 = 30;
 pub const SYS_GETRANDOM: u64 = 31;
 pub const SYS_TASK_LIST: u64 = 32;
+pub const SYS_WAIT: u64 = 33;
+pub const SYS_KILL: u64 = 34;
 
 /// Bytes in one `SYS_TASK_LIST` record.
 pub const TASK_INFO_BYTES: usize = 32;
@@ -486,9 +488,21 @@ fn sys_spawn_desc(desc: u64, receipt: u64) -> i64 {
             r.copy_from_slice(&raw[i * 16 + 8..i * 16 + 16]);
             let slot = u64::from_le_bytes(s) as u32;
             let rights = Rights(u32::from_le_bytes([r[0], r[1], r[2], r[3]]));
-            let Some(cap) =
-                sched::with_current(|t| t.caps.derive(slot, rights).map(|c| Grant::of(c)))
-            else {
+            // Spawn already requires `Control` with `SPAWN` — the highest
+            // authority in the system — so the `GRANT` right that `derive`
+            // demands for IPC delegation is not asked again here: a spawner
+            // delegates what it holds, reduced to the requested rights, and
+            // the authority check above is what gates who may spawn at all.
+            // This is what lets a shell that holds `fs`/`console` (without
+            // `GRANT`) start a program and hand those same capabilities on.
+            let Some(cap) = sched::with_current(|t| {
+                t.caps.get(slot).map(|c| {
+                    Grant::of(Capability {
+                        object: c.object.clone(),
+                        rights: c.rights.intersect(rights),
+                    })
+                })
+            }) else {
                 return EPERM;
             };
             grants.push(cap);
@@ -794,6 +808,64 @@ fn sys_getrandom(ptr: u64, len: u64) -> i64 {
     }
 }
 
+/// Wait for a task to finish and collect its exit code.
+///
+/// `flags & 1` is `WNOHANG`: return `EAGAIN` at once when the task is still
+/// running. When `out_code_ptr` is non-null the exit code is written there as
+/// a little-endian `i64`. Returns the task id on success, `EINVAL` when no
+/// such task ever existed, `EFAULT` on a bad pointer.
+///
+/// The sleep-recheck loop takes no lock across `sleep_ms`: every check is a
+/// fresh lookup under the table lock or the exit-ring lock, so a waiter can
+/// never deadlock the scheduler or the task it is waiting for.
+fn sys_wait(task_id: u64, flags: u64, out_code_ptr: u64) -> i64 {
+    let id = task_id as u32;
+    if id == 0 {
+        return EINVAL;
+    }
+    if out_code_ptr != 0 && !user_range_ok(out_code_ptr, 8) {
+        return EFAULT;
+    }
+    let nohang = flags & 1 != 0;
+    loop {
+        if let Some(code) = sched::try_exit_code(id) {
+            if out_code_ptr != 0 {
+                if let Err(e) = copy_to_user(out_code_ptr, &code.to_le_bytes()) {
+                    return e;
+                }
+            }
+            return id as i64;
+        }
+        if !sched::is_alive(id) {
+            return EINVAL;
+        }
+        if nohang {
+            return EAGAIN;
+        }
+        sched::sleep_ms(5);
+    }
+}
+
+/// Terminate a user task. The caller must hold a `Control` capability with
+/// `SPAWN` in `ctl_slot` — the same authority that spawns services and revokes
+/// other tasks' capabilities. The authority is checked before the target is
+/// looked up, so the answer does not tell an unprivileged task which tasks
+/// exist. Kernel tasks, idle tasks and the caller itself are refused.
+fn sys_kill(ctl_slot: u64, task_id: u64, exit_code: u64) -> i64 {
+    let allowed = sched::with_current(|t| {
+        t.caps
+            .lookup(ctl_slot as u32, Rights::SPAWN)
+            .is_some_and(|c| c.is_control())
+    });
+    if !allowed {
+        return EPERM;
+    }
+    match sched::kill_user_task(task_id as u32, exit_code as i64) {
+        Ok(_) => 0,
+        Err(e) => e,
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn dispatch(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64 {
     // A tick or a reschedule request that arrived while this task was in user
@@ -805,7 +877,10 @@ pub extern "C" fn dispatch(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64 {
     if sched::take_deferred_resched() {
         sched::yield_now();
     }
-    match nr {
+    // A task killed while it was running user code notices here, before its
+    // syscall is handled.
+    sched::exit_if_killed();
+    let ret = match nr {
         SYS_LOG => sys_log(a0, a1),
         SYS_EXIT => sched::exit_current(a0 as i64),
         SYS_YIELD => {
@@ -849,10 +924,16 @@ pub extern "C" fn dispatch(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64 {
         SYS_CLOCK_REALTIME => rtc::now_secs() as i64,
         SYS_GETRANDOM => sys_getrandom(a0, a1),
         SYS_TASK_LIST => sys_task_list(a0, a1),
+        SYS_WAIT => sys_wait(a0, a1, a2),
+        SYS_KILL => sys_kill(a0, a1, a2),
         _ => {
             let name = sched::with_current(|t| t.name);
             klog!("sys", "task '{}' invoked unknown syscall {}", name, nr);
             ENOSYS
         }
-    }
+    };
+    // A task killed while blocked inside this syscall (e.g. in `recv`) notices
+    // here, before the return to user mode.
+    sched::exit_if_killed();
+    ret
 }

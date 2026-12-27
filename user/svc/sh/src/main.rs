@@ -19,7 +19,7 @@ use alloc::vec::Vec;
 
 use k1k_rt::file::{FileClient, Utf8DirEntry};
 use k1k_rt::fsproto::{self, MAX_PATH};
-use k1k_rt::{Cap, Error, granted, heap_stats, info, log, recv};
+use k1k_rt::{Cap, Error, Grant, granted, heap_stats, info, log, recv, rights};
 
 const PROMPT: &str = "k1k> ";
 const MAX_LINE: usize = 512;
@@ -95,6 +95,7 @@ fn main() -> ! {
     let fs = granted("fs");
     let k1fs = granted("k1fs");
     let net = granted("net");
+    let control = granted("control");
     let term = Term { console };
     log!("shell online (ring 3, task {})", info().task_id);
     term.line("");
@@ -111,7 +112,7 @@ fn main() -> ! {
         match msg.words[0] as u8 {
             b'\n' | b'\r' => {
                 term.put("\n");
-                run(&term, fs, k1fs, net, &mut cwd, line.trim());
+                run(&term, fs, k1fs, net, control, &mut cwd, line.trim());
                 line.clear();
                 term.put(PROMPT);
             }
@@ -155,6 +156,7 @@ fn run(
     fs: Option<Cap>,
     k1fs: Option<Cap>,
     net: Option<Cap>,
+    control: Option<Cap>,
     cwd: &mut String,
     line: &str,
 ) {
@@ -252,6 +254,9 @@ fn run(
         "wc" => wc(term, fs, k1fs, cwd, rest),
         "warp" => warp(term, k1fs, rest),
         "resolve" => resolve_cmd(term, net, rest),
+        "run" => run_cmd(term, fs, k1fs, net, control, cwd, rest, false),
+        "runbg" => run_cmd(term, fs, k1fs, net, control, cwd, rest, true),
+        "kill" => kill_cmd(term, control, rest),
         "ver" => term.line(&format!(
             "K1K {} - shell, task {}",
             env!("CARGO_PKG_VERSION"),
@@ -287,6 +292,9 @@ fn help(term: &Term) {
     term.line("wc <path>            lines, words and bytes of a file");
     term.line("warp [list|status]   WARP packages on the K1FS volume");
     term.line("resolve <host>       resolve a hostname through net");
+    term.line("run <path> [args...]   run a program and wait for it");
+    term.line("runbg <path> [args...] run a program in the background");
+    term.line("kill <pid>           terminate a running program");
     term.line("ver                  version and task id");
     term.line("clear                clear the terminal");
     term.line("echo <text>          print text");
@@ -500,6 +508,241 @@ fn resolve_cmd(term: &Term, net: Option<Cap>, rest: &str) {
             host, ip[0], ip[1], ip[2], ip[3]
         )),
         None => term.line("resolve: failed"),
+    }
+}
+
+/// `run <path> [args...]` / `runbg <path> [args...]`: load an ELF from the
+/// virtual filesystem and start it as a oneshot service, passing the shell's
+/// own `fs`, `k1fs`, `net` and `console` capabilities through. `run` waits for
+/// the program to finish and prints its exit code; `runbg` returns at once.
+fn run_cmd(
+    term: &Term,
+    fs: Option<Cap>,
+    k1fs: Option<Cap>,
+    net: Option<Cap>,
+    control: Option<Cap>,
+    cwd: &str,
+    rest: &str,
+    background: bool,
+) {
+    let cmd_name = if background { "runbg" } else { "run" };
+    let Some(ctl) = control else {
+        term.line(&format!(
+            "{}: no 'control' capability in my manifest entry",
+            cmd_name
+        ));
+        return;
+    };
+    let (input, extra_args) = split_word(rest);
+    if input.is_empty() {
+        term.line(&format!("usage: {} <path> [args...]", cmd_name));
+        return;
+    }
+
+    // Resolve the path; a bare name also tries /SVC/<UPPER>.ELF.
+    let path = match resolve(cwd, input) {
+        Ok(p) => p,
+        Err(why) => {
+            term.line(&format!("{}: {}", cmd_name, why));
+            return;
+        }
+    };
+    let path = if !input.contains('/') {
+        let upper = input.to_uppercase();
+        let convenience = format!("/SVC/{}.ELF", upper);
+        match resolve(cwd, &convenience) {
+            Ok(p) => p,
+            Err(_) => path,
+        }
+    } else {
+        path
+    };
+
+    let Some(ep) = (match path.volume {
+        Volume::Fat16 => fs,
+        Volume::K1fs => k1fs,
+    }) else {
+        term.line(&format!(
+            "{}: no '{}' capability in my manifest entry",
+            cmd_name,
+            path.volume.cap_name()
+        ));
+        return;
+    };
+
+    let mut client = match FileClient::new(ep, CLIENT_PAGES) {
+        Ok(c) => c,
+        Err(e) => {
+            term.line(&format!(
+                "{}: cannot reach the file service: {:?}",
+                cmd_name, e
+            ));
+            return;
+        }
+    };
+
+    // Stat the file to learn its size, then read it into a fresh memory object.
+    let st = match client.stat(&path.native) {
+        Ok(st) => st,
+        Err(e) => {
+            term.line(&format!("{}: {}: {:?}", cmd_name, path.virtual_path, e));
+            client.disconnect();
+            return;
+        }
+    };
+    if st.is_dir || st.size == 0 {
+        term.line(&format!(
+            "{}: {}: not an ELF image",
+            cmd_name, path.virtual_path
+        ));
+        client.disconnect();
+        return;
+    }
+    let size = st.size as usize;
+    let pages = size.div_ceil(4096);
+    let img_cap = match k1k_rt::mem_create(pages) {
+        Ok(c) => c,
+        Err(e) => {
+            term.line(&format!(
+                "{}: cannot allocate {} pages: {:?}",
+                cmd_name, pages, e
+            ));
+            client.disconnect();
+            return;
+        }
+    };
+    let img_ptr = match k1k_rt::mem_map(img_cap, true) {
+        Ok(p) => p,
+        Err(e) => {
+            term.line(&format!("{}: cannot map image: {:?}", cmd_name, e));
+            client.disconnect();
+            return;
+        }
+    };
+    let file = match client.open(&path.native) {
+        Ok(f) => f,
+        Err(e) => {
+            term.line(&format!("{}: {}: {:?}", cmd_name, path.virtual_path, e));
+            client.disconnect();
+            return;
+        }
+    };
+    let dest = unsafe { core::slice::from_raw_parts_mut(img_ptr, size) };
+    let mut offset = 0usize;
+    let mut chunk = [0u8; 4096];
+    let mut read_ok = true;
+    while offset < size {
+        let want = (size - offset).min(chunk.len());
+        match client.read(file, offset as u64, &mut chunk[..want]) {
+            Ok(0) => {
+                read_ok = false;
+                break;
+            }
+            Ok(n) => {
+                dest[offset..offset + n].copy_from_slice(&chunk[..n]);
+                offset += n;
+            }
+            Err(_) => {
+                read_ok = false;
+                break;
+            }
+        }
+    }
+    let _ = client.close(file);
+    client.disconnect();
+    if !read_ok || offset != size {
+        term.line(&format!("{}: {}: read failed", cmd_name, path.virtual_path));
+        return;
+    }
+
+    // Derive the service name from the file name: /SVC/CHELLO.ELF -> chello.
+    let leaf = path.native.rsplit('/').next().unwrap_or(&path.native);
+    let name = leaf
+        .rsplit_once('.')
+        .map(|(stem, _)| stem)
+        .unwrap_or(leaf)
+        .to_lowercase();
+
+    // Hand the child the capabilities the shell holds: fs, k1fs, net, console.
+    // Never control or tty — a child must not be able to spawn or kill.
+    let mut grants: Vec<Grant> = Vec::new();
+    let mut cap_names: Vec<(&str, u32)> = Vec::new();
+    if let Some(c) = fs {
+        cap_names.push(("fs", grants.len() as u32));
+        grants.push(Grant::with(c, rights::SEND));
+    }
+    if let Some(c) = k1fs {
+        cap_names.push(("k1fs", grants.len() as u32));
+        grants.push(Grant::with(c, rights::SEND));
+    }
+    if let Some(c) = net {
+        cap_names.push(("net", grants.len() as u32));
+        grants.push(Grant::with(c, rights::SEND));
+    }
+    if let Some(c) = granted("console") {
+        cap_names.push(("console", grants.len() as u32));
+        grants.push(Grant::with(c, rights::MAP_WRITE));
+    }
+
+    // Launch arguments: caps mapping, oneshot flag, and any extra user args.
+    let mut args = String::from("caps=");
+    for (i, (n, slot)) in cap_names.iter().enumerate() {
+        if i > 0 {
+            args.push(',');
+        }
+        args.push_str(n);
+        args.push('=');
+        args.push_str(&format!("{}", slot));
+    }
+    args.push_str("\noneshot=1");
+    if !extra_args.is_empty() {
+        args.push('\n');
+        args.push_str(extra_args);
+    }
+
+    match k1k_rt::spawn_with(ctl, img_cap, size, &name, &grants, &args) {
+        Ok(pid) => {
+            if background {
+                term.line(&format!("started {} as pid {}", name, pid));
+            } else {
+                match k1k_rt::wait_task(pid, false) {
+                    Ok(code) => {
+                        term.line(&format!("run: {} (pid {}) exited with {}", name, pid, code))
+                    }
+                    Err(e) => term.line(&format!(
+                        "run: {} (pid {}): wait failed: {:?}",
+                        name, pid, e
+                    )),
+                }
+            }
+        }
+        Err(e) => term.line(&format!("{}: spawn failed: {:?}", cmd_name, e)),
+    }
+}
+
+/// `kill <pid>`: terminate a running user task through the control capability.
+fn kill_cmd(term: &Term, control: Option<Cap>, rest: &str) {
+    let (pid_str, extra) = split_word(rest);
+    if pid_str.is_empty() || !extra.is_empty() {
+        term.line("usage: kill <pid>");
+        return;
+    }
+    let Some(ctl) = control else {
+        term.line("kill: no 'control' capability in my manifest entry");
+        return;
+    };
+    let pid = match pid_str.parse::<u32>() {
+        Ok(p) => p,
+        Err(_) => {
+            term.line(&format!("kill: '{}': not a number", pid_str));
+            return;
+        }
+    };
+    match k1k_rt::kill_task(ctl, pid) {
+        Ok(()) => term.line(&format!("killed pid {}", pid)),
+        Err(Error::Perm) => term.line(&format!("kill: pid {}: not permitted", pid)),
+        Err(Error::Inval) => term.line(&format!("kill: pid {}: no such task", pid)),
+        Err(e) => term.line(&format!("kill: pid {}: {:?}", pid, e)),
     }
 }
 

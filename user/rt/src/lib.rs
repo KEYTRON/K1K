@@ -124,6 +124,9 @@ pub mod sys {
     pub const DEV_CONFIG: u64 = 29;
     pub const CLOCK_REALTIME: u64 = 30;
     pub const GETRANDOM: u64 = 31;
+    pub const TASK_LIST: u64 = 32;
+    pub const WAIT: u64 = 33;
+    pub const KILL: u64 = 34;
 }
 
 /// Maximum capabilities one `spawn` can hand over.
@@ -332,6 +335,43 @@ pub fn yield_now() {
 /// different object in its place.
 pub fn cap_revoke(task: u32, slot: Cap) -> Result<()> {
     check(syscall(sys::CAP_REVOKE, task as u64, slot.0 as u64, 0, 0)).map(|_| ())
+}
+
+/// Wait for a task to finish and return its exit code.
+///
+/// With `nohang` the call returns `Err(Error::Again)` at once when the task is
+/// still running; otherwise it blocks until the task exits. `Err(Error::Inval)`
+/// means no such task ever existed.
+pub fn wait_task(task_id: u32, nohang: bool) -> Result<i64> {
+    let mut code: i64 = 0;
+    let flags = if nohang { 1 } else { 0 };
+    let ret = check(syscall(
+        sys::WAIT,
+        task_id as u64,
+        flags,
+        &mut code as *mut i64 as u64,
+        0,
+    ))?;
+    if ret == task_id as u64 {
+        Ok(code)
+    } else {
+        Err(Error::Unknown)
+    }
+}
+
+/// Terminate a user task. Requires a `Control` capability with `SPAWN` — the
+/// same authority that spawns services. Kernel tasks, idle tasks and the
+/// caller itself cannot be killed.
+pub fn kill_task(ctl: Cap, task_id: u32) -> Result<()> {
+    // Exit code -9 (SIGKILL convention): the target exits with this code.
+    check(syscall(
+        sys::KILL,
+        ctl.0 as u64,
+        task_id as u64,
+        (-9i64) as u64,
+        0,
+    ))
+    .map(|_| ())
 }
 
 /// Nanoseconds since boot, monotonic on every core.
