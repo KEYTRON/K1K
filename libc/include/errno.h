@@ -14,4 +14,18 @@ extern int errno;
 #define ENOSPC 28
 #define ERANGE 34
 #define ENOTEMPTY 39
+#define EAGAIN 11
+#define EWOULDBLOCK EAGAIN
+#define EMFILE 24
+#define ENOTSOCK 88
+#define EPROTONOSUPPORT 93
+#define EOPNOTSUPP 95
+#define EAFNOSUPPORT 97
+#define EADDRINUSE 98
+#define ECONNABORTED 103
+#define EISCONN 106
+#define ENOTCONN 107
+#define ETIMEDOUT 110
+#define ECONNREFUSED 111
+#define EHOSTUNREACH 113
 #endif

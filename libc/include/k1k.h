@@ -52,6 +52,27 @@ int k1kc_net_resolve(const char *name, size_t len, uint32_t *ip_be);
 /* Kernel entropy (RDRAND when available); the timing fallback is not secure. */
 void k1kc_entropy(void *out, size_t len);
 
+/* Page-backed anonymous memory: `pages` 4 KiB pages as one kernel memory
+   object, mapped read-write; NULL when the kernel or the table refuses.
+   k1kc_munmap_pages gives the mapping back (0, or -1 for a foreign pointer). */
+void *k1kc_mmap_pages(size_t pages);
+int k1kc_munmap_pages(void *ptr, size_t pages);
+
+/* Sockets over netproto; handles are the ids the `net` service hands out.
+   ip_be is the address as one big-endian u32 (10.0.2.2 is 0x0A000202) and
+   ports are host order. tcp_connect returns the client's default socket.
+   send/recv: bytes, or -1 on error and -2 on timeout / nothing ready. */
+int k1kc_sock_tcp_connect(uint32_t ip_be, uint16_t port);
+int k1kc_sock_tcp_listen(uint16_t port);
+int k1kc_sock_tcp_accept(int handle, uint32_t *out_ip_be, uint16_t *out_port);
+long k1kc_sock_tcp_send(int handle, const void *buf, size_t len);
+long k1kc_sock_tcp_recv(int handle, void *buf, size_t len);
+int k1kc_sock_tcp_close(int handle);
+int k1kc_sock_udp_bind(uint16_t port);
+long k1kc_sock_udp_sendto(int handle, uint32_t ip_be, uint16_t port, const void *buf, size_t len);
+long k1kc_sock_udp_recvfrom(int handle, void *buf, size_t len, uint32_t *out_ip_be, uint16_t *out_port);
+int k1kc_sock_udp_close(int handle);
+
 #ifdef __cplusplus
 }
 #endif

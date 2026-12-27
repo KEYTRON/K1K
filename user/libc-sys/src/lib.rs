@@ -20,8 +20,8 @@ use core::cell::UnsafeCell;
 use k1k_rt::file::FileClient;
 
 use k1k_rt::{
-    Cap, console_write, ep_create, fsproto, granted, info, log_bytes, mem_create, mem_map,
-    netproto, recv, rights, send, send_cap,
+    Cap, cap_drop, console_write, ep_create, fsproto, granted, info, log_bytes, mem_create,
+    mem_map, netproto, recv, rights, send, send_cap,
 };
 
 unsafe extern "C" {
@@ -518,4 +518,294 @@ pub unsafe extern "C" fn k1kc_net_resolve(name: *const u8, len: usize, ip_be: *m
         }
         _ => -1,
     }
+}
+/// The handle of the socket netproto::CONNECT opens: the service keeps one
+/// default socket per client, and SEND/RECV/CLOSE act on it.
+const SOCK_DEFAULT: c_int = 1;
+
+/// Like net_ask, with the third reply word (peer address, bound port).
+fn net_ask3(l: &NetLink, w0: u64, a: u64, b: u64) -> Option<(u64, u64, u64)> {
+    send(l.net, w0, a, b).ok()?;
+    let m = recv(l.reply).ok()?;
+    Some((m.words[0], m.words[1], m.words[2]))
+}
+
+/// Connect to ip_be:port over TCP. The handle is the client's default socket;
+/// -1 without a net capability, -2 timeout, -3 refused, -4 any other refusal
+/// (including a default socket that is still open).
+#[unsafe(no_mangle)]
+pub extern "C" fn k1kc_sock_tcp_connect(ip_be: u32, port: u16) -> c_int {
+    let Some(l) = net_link() else { return -1 };
+    match net_ask(l, netproto::CONNECT, ip_be as u64, port as u64) {
+        Some((0, _)) => SOCK_DEFAULT,
+        Some((s, _)) if s == netproto::STATUS_TIMEOUT => -2,
+        Some((s, _)) if s == netproto::STATUS_REFUSED => -3,
+        _ => -4,
+    }
+}
+
+/// Listen on port; the listener id, or -1.
+#[unsafe(no_mangle)]
+pub extern "C" fn k1kc_sock_tcp_listen(port: u16) -> c_int {
+    let Some(l) = net_link() else { return -1 };
+    match net_ask(l, netproto::LISTEN, port as u64, 0) {
+        Some((0, id)) => id as c_int,
+        _ => -1,
+    }
+}
+
+/// Accept on listener handle; the socket id, or -1 (-2 when nothing is
+/// pending). The peer comes back big-endian / host order.
+#[unsafe(no_mangle)]
+pub extern "C" fn k1kc_sock_tcp_accept(
+    handle: c_int,
+    out_ip: *mut u32,
+    out_port: *mut u16,
+) -> c_int {
+    let Some(l) = net_link() else { return -1 };
+    match net_ask3(l, netproto::ACCEPT, handle as u64, 0) {
+        Some((0, sock, packed)) => {
+            unsafe {
+                if !out_ip.is_null() {
+                    *out_ip = (packed >> 16) as u32;
+                }
+                if !out_port.is_null() {
+                    *out_port = (packed & 0xFFFF) as u16;
+                }
+            }
+            sock as c_int
+        }
+        Some((s, _, _)) if s == netproto::STATUS_AGAIN => -2,
+        _ => -1,
+    }
+}
+
+/// Send all len bytes on handle; the count, or -1.
+///
+/// # Safety
+/// buf must be valid for len bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn k1kc_sock_tcp_send(handle: c_int, buf: *const u8, len: usize) -> isize {
+    let Some(l) = net_link() else { return -1 };
+    let (op, packed) = if handle == SOCK_DEFAULT {
+        (netproto::SEND, 0)
+    } else {
+        (netproto::SOCK_SEND, (handle as u64) << 32)
+    };
+    let mut done = 0usize;
+    while done < len {
+        let n = (len - done).min(NET_BUF);
+        unsafe { core::ptr::copy_nonoverlapping(buf.add(done), l.buf, n) };
+        match net_ask(l, op, packed, n as u64) {
+            Some((0, sent)) if sent as usize == n => done += n,
+            Some((0, sent)) if sent as usize > 0 && (sent as usize) < n => done += sent as usize,
+            _ => return -1,
+        }
+    }
+    done as isize
+}
+
+/// Receive up to len bytes: the count, 0 when the peer closed, -1 on error
+/// and -2 on timeout.
+///
+/// # Safety
+/// out must be writable for len bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn k1kc_sock_tcp_recv(handle: c_int, out: *mut u8, len: usize) -> isize {
+    let Some(l) = net_link() else { return -1 };
+    let want = len.min(NET_BUF);
+    let (op, packed) = if handle == SOCK_DEFAULT {
+        (netproto::RECV, 0)
+    } else {
+        (netproto::SOCK_RECV, (handle as u64) << 32)
+    };
+    match net_ask(l, op, packed, want as u64) {
+        Some((0, n)) => {
+            let n = (n as usize).min(want);
+            unsafe { core::ptr::copy_nonoverlapping(l.buf, out, n) };
+            n as isize
+        }
+        Some((s, _)) if s == netproto::STATUS_TIMEOUT => -2,
+        _ => -1,
+    }
+}
+
+/// Close socket handle; 0 or -1.
+#[unsafe(no_mangle)]
+pub extern "C" fn k1kc_sock_tcp_close(handle: c_int) -> c_int {
+    let Some(l) = net_link() else { return -1 };
+    let r = if handle == SOCK_DEFAULT {
+        net_ask(l, netproto::CLOSE, 0, 0)
+    } else {
+        net_ask(l, netproto::SOCK_CLOSE, handle as u64, 0)
+    };
+    match r {
+        Some((0, _)) => 0,
+        _ => -1,
+    }
+}
+
+/// Bind a UDP socket to port (0 picks one); the handle, or -1.
+#[unsafe(no_mangle)]
+pub extern "C" fn k1kc_sock_udp_bind(port: u16) -> c_int {
+    let Some(l) = net_link() else { return -1 };
+    match net_ask3(l, netproto::UDP_BIND, port as u64, 0) {
+        Some((0, handle, _)) => handle as c_int,
+        _ => -1,
+    }
+}
+
+/// Send one datagram; the bytes sent, or -1.
+///
+/// # Safety
+/// buf must be valid for len bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn k1kc_sock_udp_sendto(
+    handle: c_int,
+    ip_be: u32,
+    port: u16,
+    buf: *const u8,
+    len: usize,
+) -> isize {
+    let Some(l) = net_link() else { return -1 };
+    let n = len.min(NET_BUF).min(0xFFFF);
+    unsafe { core::ptr::copy_nonoverlapping(buf, l.buf, n) };
+    // The destination port and the length ride in the high half of word 0.
+    let packed = ((port as u64) << 16) | n as u64;
+    match net_ask(
+        l,
+        netproto::UDP_SENDTO | (packed << 32),
+        handle as u64,
+        ip_be as u64,
+    ) {
+        Some((0, sent)) => sent as isize,
+        _ => -1,
+    }
+}
+
+/// Receive one datagram: the length, -1 on error, -2 when nothing is ready.
+///
+/// # Safety
+/// out must be writable for len bytes; the out-pointers must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn k1kc_sock_udp_recvfrom(
+    handle: c_int,
+    out: *mut u8,
+    len: usize,
+    out_ip: *mut u32,
+    out_port: *mut u16,
+) -> isize {
+    let Some(l) = net_link() else { return -1 };
+    match net_ask3(l, netproto::UDP_RECVFROM, handle as u64, 0) {
+        Some((0, n, packed)) => {
+            let n = (n as usize).min(len);
+            unsafe {
+                core::ptr::copy_nonoverlapping(l.buf, out, n);
+                if !out_ip.is_null() {
+                    *out_ip = packed as u32;
+                }
+                if !out_port.is_null() {
+                    *out_port = (packed >> 32) as u16;
+                }
+            }
+            n as isize
+        }
+        Some((s, _, _)) if s == netproto::STATUS_AGAIN => -2,
+        _ => -1,
+    }
+}
+
+/// Close UDP socket handle; 0 or -1.
+#[unsafe(no_mangle)]
+pub extern "C" fn k1kc_sock_udp_close(handle: c_int) -> c_int {
+    let Some(l) = net_link() else { return -1 };
+    match net_ask(l, netproto::UDP_CLOSE, handle as u64, 0) {
+        Some((0, _)) => 0,
+        _ => -1,
+    }
+}
+
+const MAP_SLOTS: usize = 64;
+/// How many released regions stay mapped for reuse before their capability
+/// goes back to the kernel for good.
+const MAP_KEEP: usize = 4;
+
+/// Page-backed mappings: the address the kernel chose, the page count, the
+/// capability, whether we still hold it, and whether it is handed out.
+struct Maps {
+    addr: [usize; MAP_SLOTS],
+    pages: [usize; MAP_SLOTS],
+    cap: [u32; MAP_SLOTS],
+    held: [bool; MAP_SLOTS],
+    live: [bool; MAP_SLOTS],
+}
+
+struct MapCell(UnsafeCell<Maps>);
+// A C program here is one task with one thread of control.
+unsafe impl Sync for MapCell {}
+
+static MAPS: MapCell = MapCell(UnsafeCell::new(Maps {
+    addr: [0; MAP_SLOTS],
+    pages: [0; MAP_SLOTS],
+    cap: [0; MAP_SLOTS],
+    held: [false; MAP_SLOTS],
+    live: [false; MAP_SLOTS],
+}));
+
+/// Map pages fresh zeroed 4 KiB pages read-write, as one memory object; null
+/// when the kernel refuses or the table is full.
+#[unsafe(no_mangle)]
+pub extern "C" fn k1kc_mmap_pages(pages: usize) -> *mut u8 {
+    if pages == 0 {
+        return core::ptr::null_mut();
+    }
+    let maps = unsafe { &mut *MAPS.0.get() };
+    // A released region of the same size is still mapped: hand it out again
+    // instead of asking the kernel for more.
+    for i in 0..MAP_SLOTS {
+        if maps.held[i] && !maps.live[i] && maps.pages[i] == pages {
+            maps.live[i] = true;
+            return maps.addr[i] as *mut u8;
+        }
+    }
+    let Some(empty) = (0..MAP_SLOTS).find(|&i| !maps.held[i] && !maps.live[i]) else {
+        return core::ptr::null_mut();
+    };
+    let Ok(cap) = mem_create(pages) else {
+        return core::ptr::null_mut();
+    };
+    let Ok(addr) = mem_map(cap, true) else {
+        let _ = cap_drop(cap);
+        return core::ptr::null_mut();
+    };
+    maps.addr[empty] = addr as usize;
+    maps.pages[empty] = pages;
+    maps.cap[empty] = cap.0;
+    maps.held[empty] = true;
+    maps.live[empty] = true;
+    addr
+}
+
+/// Give a mapping from k1kc_mmap_pages back: 0, or -1 when ptr is not one of
+/// ours. A few released regions stay mapped for reuse; beyond that the
+/// capability is dropped and the slot is free again.
+#[unsafe(no_mangle)]
+pub extern "C" fn k1kc_munmap_pages(ptr: *mut u8, pages: usize) -> c_int {
+    let _ = pages;
+    let maps = unsafe { &mut *MAPS.0.get() };
+    let Some(i) = (0..MAP_SLOTS).find(|&i| maps.live[i] && maps.addr[i] == ptr as usize) else {
+        return -1;
+    };
+    maps.live[i] = false;
+    let idle = (0..MAP_SLOTS)
+        .filter(|&j| maps.held[j] && !maps.live[j])
+        .count();
+    if idle > MAP_KEEP {
+        let _ = cap_drop(Cap(maps.cap[i]));
+        maps.held[i] = false;
+        maps.addr[i] = 0;
+        maps.pages[i] = 0;
+        maps.cap[i] = 0;
+    }
+    0
 }

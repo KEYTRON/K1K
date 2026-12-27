@@ -9,6 +9,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #include <time.h>
 #include <sys/time.h>
@@ -151,6 +152,43 @@ int main(void) {
                env_ok, clock_ok, stat_ok, read_ok, write_ok);
         return 1;
     }
+    /* Page-backed memory: an anonymous mapping of two pages, then a malloc
+       large enough to be served by the same page-backed path. */
+    unsigned char *m = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    int map_ok = 0;
+    if (m != MAP_FAILED) {
+        map_ok = 1;
+        for (size_t i = 0; i < 8192; i++) m[i] = (unsigned char)(i * 7u + 1u);
+        for (size_t i = 0; i < 8192; i++)
+            if (m[i] != (unsigned char)(i * 7u + 1u)) { map_ok = 0; break; }
+        if (munmap(m, 8192) != 0) map_ok = 0;
+    }
+    const size_t big = 64u * 1024u;
+    unsigned char *p = malloc(big);
+    int big_ok = 0;
+    if (p) {
+        big_ok = 1;
+        for (size_t i = 0; i < big; i++) p[i] = (unsigned char)(i ^ 0x5Au);
+        for (size_t i = 0; i < big; i++)
+            if (p[i] != (unsigned char)(i ^ 0x5Au)) { big_ok = 0; break; }
+        unsigned char *q = realloc(p, 96u * 1024u);
+        if (!q) {
+            big_ok = 0;
+        } else {
+            for (size_t i = 0; i < big; i++)
+                if (q[i] != (unsigned char)(i ^ 0x5Au)) { big_ok = 0; break; }
+            p = q;
+        }
+        free(p);
+    }
+    if (map_ok && big_ok) {
+        printf("chello: mmap/large-malloc: ok\n");
+    } else {
+        printf("chello: mmap/large-malloc: FAILED (mmap %d, malloc %d)\n", map_ok, big_ok);
+        return 1;
+    }
+
     printf("chello: done\n");
+
     return 0;
 }

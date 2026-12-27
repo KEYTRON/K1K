@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <sys/socket.h>
 #include <k1k.h>
 
 /* POSIX descriptors over the file service. Descriptors 0/1/2 are the terminal:
@@ -99,6 +100,7 @@ int open(const char *path, int flags, ...) {
 }
 
 ssize_t read(int fd, void *buf, size_t n) {
+    if (fd >= SOCK_FD_BASE) return (ssize_t)k1k_sock_read(fd, buf, n);
     if (fd == 0) return 0;
     struct fdentry *f = slot(fd);
     if (!f || f->writable) { errno = EBADF; return -1; }
@@ -111,6 +113,7 @@ ssize_t read(int fd, void *buf, size_t n) {
 }
 
 ssize_t write(int fd, const void *buf, size_t n) {
+    if (fd >= SOCK_FD_BASE) return (ssize_t)k1k_sock_write(fd, buf, n);
     if (fd == 1 || fd == 2) {
         long r = k1kc_write(fd, buf, n);
         return r < 0 ? -1 : (ssize_t)r;
@@ -139,6 +142,7 @@ long lseek(int fd, long off, int whence) {
 }
 
 int close(int fd) {
+    if (fd >= SOCK_FD_BASE) return k1k_sock_close(fd);
     if (fd == 0 || fd == 1 || fd == 2) return 0;
     struct fdentry *f = slot(fd);
     if (!f) return -1;

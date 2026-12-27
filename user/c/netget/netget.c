@@ -8,6 +8,11 @@
 #include <string.h>
 #include <stdlib.h>
 #include <k1k.h>
+#include <errno.h>
+#include <unistd.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 #include <curl/curl.h>
 #include "bearssl.h"
 
@@ -240,13 +245,56 @@ static int ca_tests(void) {
     return ok && refused;
 }
 
+/* The same fetch through the POSIX socket API: socket/connect/send/recv/close
+   on descriptors >= SOCK_FD_BASE. */
+static int posix_socket_test(void) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        printf("netget: posix-socket: socket failed (errno %d)\n", errno);
+        return 0;
+    }
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(18791);
+    if (inet_pton(AF_INET, "10.0.2.2", &sa.sin_addr) != 1) {
+        printf("netget: posix-socket: inet_pton failed\n");
+        close(fd);
+        return 0;
+    }
+    if (connect(fd, (struct sockaddr *)&sa, sizeof sa) != 0) {
+        printf("netget: posix-socket: connect failed (errno %d)\n", errno);
+        close(fd);
+        return 0;
+    }
+    const char *req = "GET /k1k-net.txt HTTP/1.0\r\nHost: 10.0.2.2\r\n\r\n";
+    if (send(fd, req, strlen(req), 0) < 0) {
+        printf("netget: posix-socket: send failed (errno %d)\n", errno);
+        close(fd);
+        return 0;
+    }
+    size_t n = 0;
+    while (n < sizeof body - 1) {
+        k1k_ssize_t r = recv(fd, body + n, sizeof body - 1 - n, 0);
+        if (r <= 0) break;
+        n += (size_t)r;
+    }
+    close(fd);
+    body[n] = 0;
+    int ok = strstr((char *)body, "K1K-NET-OK") != NULL;
+    printf("netget: posix-socket: %s (%u bytes)\n", ok ? "ok" : "FAILED", (unsigned)n);
+    return ok;
+}
+
 int main(void) {
     int a = plain();
+
     if (a) printf("netget: http ok\n");
     int b = secure();
     if (b) printf("netget: https ok\n");
     int c = curl_tests();
     int d = chunked_test();
     int e = ca_tests();
-    return a && b && c && d && e ? 0 : 1;
+    int f = posix_socket_test();
+    return a && b && c && d && e && f ? 0 : 1;
 }
