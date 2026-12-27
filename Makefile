@@ -171,6 +171,8 @@ test-libc:
 	$(BUILD)/libc/warp-inflate-test $(BUILD)/libc/test.tar.gz "k1k-inflate-ok"
 	cc -O1 -Wall -Wextra -idirafter libc/include -Iuser/c/warpinit -o $(BUILD)/libc/warpinit-test libc/tests/warpinit-test.c
 	$(BUILD)/libc/warpinit-test
+	cc -O1 -Wall -Wextra -idirafter libc/include -o $(BUILD)/libc/socket-mmap-test libc/tests/socket-mmap-test.c
+	$(BUILD)/libc/socket-mmap-test
 
 # FAT disk image: /SVC holds the service images and the manifest that says
 # which of them to start, with what capabilities. WARP stages /SVC: each service is
@@ -293,6 +295,7 @@ test: test-iso $(DISK) $(K1FS_DISK) test-fat test-k1fs
 		&& grep -q 'netget: http11/chunked: ok' $(BUILD)/serial.log \
 		&& grep -q 'netget: tls/x509-ca: ok' $(BUILD)/serial.log \
 		&& grep -q 'netget: tls/untrusted-ca: refused' $(BUILD)/serial.log \
+		&& grep -q 'netget: posix-socket: ok' $(BUILD)/serial.log \
 		&& grep -q 'k1srv\] k1srv: listening on tcp :8080' $(BUILD)/serial.log \
 		&& grep -q 'k1srv\] k1srv: listening on udp :8081' $(BUILD)/serial.log \
 		&& test -f $(BUILD)/k1srv-probe.ok \
@@ -315,6 +318,7 @@ test: test-iso $(DISK) $(K1FS_DISK) test-fat test-k1fs
 		&& grep -q 'rtc\] ' $(BUILD)/serial.log \
 		&& grep -q 'chello: rtc/rng: ok' $(BUILD)/serial.log \
 		&& grep -q 'chello: posix/env/clock: ok' $(BUILD)/serial.log \
+		&& grep -q 'chello: mmap/large-malloc: ok' $(BUILD)/serial.log \
 		&& grep -q 'chello: done' $(BUILD)/serial.log \
 		&& grep -q "started 'hello' from /SVC/HELLO.ELF" $(BUILD)/serial.log \
 		&& grep -q "started 'flaky' from /SVC/FLAKY.EOF" $(BUILD)/serial.log \

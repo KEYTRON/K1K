@@ -114,20 +114,22 @@ static EXIT_RING: Mutex<ExitRing> = Mutex::new(ExitRing {
 /// Record a task's exit code in the ring, overwriting the oldest entry when
 /// full. Called from `exit_current` with interrupts already disabled.
 fn record_exit(id: TaskId, code: i64) {
-    let mut ring = EXIT_RING.lock();
-    let head = ring.head;
-    ring.entries[head] = (id, code);
-    ring.head = (head + 1) % EXIT_RING_SIZE;
-    if ring.count < EXIT_RING_SIZE {
-        ring.count += 1;
-    }
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut ring = EXIT_RING.lock();
+        let head = ring.head;
+        ring.entries[head] = (id, code);
+        ring.head = (head + 1) % EXIT_RING_SIZE;
+        if ring.count < EXIT_RING_SIZE {
+            ring.count += 1;
+        }
+    });
 }
 
 /// The exit code of a finished task, from the ring buffer or from a Dead task
 /// still waiting in the table to be reaped. `None` when the task has not
 /// finished (or never existed).
 pub fn try_exit_code(id: TaskId) -> Option<i64> {
-    {
+    if let Some(code) = x86_64::instructions::interrupts::without_interrupts(|| {
         let ring = EXIT_RING.lock();
         for i in 0..ring.count {
             let idx = (ring.head + EXIT_RING_SIZE - ring.count + i) % EXIT_RING_SIZE;
@@ -135,6 +137,9 @@ pub fn try_exit_code(id: TaskId) -> Option<i64> {
                 return Some(ring.entries[idx].1);
             }
         }
+        None
+    }) {
+        return Some(code);
     }
     table(|s| {
         s.tasks.get(&id).and_then(|t| {
