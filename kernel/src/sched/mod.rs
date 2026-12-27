@@ -454,6 +454,16 @@ fn enqueue_from(from: &'static str, cpu: u32, task: *mut Task) {
     run_queue(cpu).queued.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Push a task whose placement was already atomically claimed as `QUEUED`
+/// (under `task.handoff`) onto `cpu`'s run queue.
+fn push_claimed(cpu: u32, task: *mut Task) {
+    if !task_ptr_ok(task) {
+        return;
+    }
+    run_queue_locked(cpu, |q| q.push_back(task));
+    run_queue(cpu).queued.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Take a task off a CPU's run queue, or `None` if it is empty.
 fn dequeue(cpu: u32) -> Option<*mut Task> {
     let mut task = run_queue_locked(cpu, |q| q.pop_front());
@@ -540,8 +550,11 @@ pub fn schedule() {
             Some(ptr) => unsafe { &*ptr },
             None => {
                 // Nothing anywhere. Keep running what we are running if it is
-                // still runnable, and otherwise fall back to this CPU's idle task.
-                if cur.state() == State::Running {
+                // still runnable (including a task woken back to Ready before
+                // we switched away from it), and otherwise fall back to idle.
+                if matches!(cur.state(), State::Running | State::Ready) {
+                    cur.set_state(State::Running);
+                    cur.reset_quantum();
                     return;
                 }
                 unsafe { &*pc.idle_ptr }
@@ -661,22 +674,29 @@ pub extern "C" fn finish_switch() {
     // Safety: `prev_task` was set by this CPU immediately before the switch, so
     // the task is still in the table and still owned by nobody.
     let task = unsafe { &*ptr };
-    if !task.move_to(task::RUNNING, task::NOWHERE) {
-        report(
-            "task was not running when a cpu left it",
-            alloc::format!(
-                "cpu {} finishes switching away from task {} '{}', found in place {} (state {:?})",
-                percpu::cpu_id(),
-                task.id,
-                task.name,
-                task.where_is(),
-                task.state()
-            ),
-        );
-    }
-    task.release_cpu();
-    if task.state() == State::Ready && !task.is_idle {
-        enqueue_from("finish_switch", percpu::cpu_id(), ptr);
+    // Serialize leaving the CPU with any concurrent `wake()` / `on_tick()` on
+    // another CPU so x86 TSO store-load reordering cannot drop a wakeup (task
+    // left Ready + NOWHERE) or enqueue it twice.
+    let requeue = {
+        let _g = task.handoff.lock();
+        if !task.move_to(task::RUNNING, task::NOWHERE) {
+            report(
+                "task was not running when a cpu left it",
+                alloc::format!(
+                    "cpu {} finishes switching away from task {} '{}', found in place {} (state {:?})",
+                    percpu::cpu_id(),
+                    task.id,
+                    task.name,
+                    task.where_is(),
+                    task.state()
+                ),
+            );
+        }
+        task.release_cpu();
+        task.state() == State::Ready && !task.is_idle && task.move_to(task::NOWHERE, task::QUEUED)
+    };
+    if requeue {
+        push_claimed(percpu::cpu_id(), ptr);
     }
 }
 
@@ -720,46 +740,39 @@ pub fn mark_blocked() {
 }
 
 pub fn wake(id: TaskId) {
-    let (ptr, target, still_on_a_cpu) = table(|s| {
+    let (ptr, target) = table(|s| {
         let Some(t) = s.tasks.get_mut(&id) else {
-            return (core::ptr::null_mut(), 0, false);
+            return (core::ptr::null_mut(), 0);
         };
+        let _g = t.handoff.lock();
         if !matches!(t.state(), State::Blocked | State::Sleeping) {
-            return (core::ptr::null_mut(), 0, false);
+            return (core::ptr::null_mut(), 0);
         }
         t.set_state(State::Ready);
-        // A task that is still on a CPU is not this CPU's to queue. It is on
-        // that CPU's stack until that CPU finishes switching away from it, and
-        // the switch itself will notice that the task is Ready now and put it
-        // back on a run queue. Queuing it here as well is how one task ends up
-        // on two queues and gets run by two CPUs at once.
-        let owner = t.cpu();
-        if owner.is_some() {
-            return (core::ptr::null_mut(), 0, true);
+        // A task that is still on a CPU is not this CPU's to queue. Because we
+        // hold `t.handoff`, `finish_switch` will acquire `t.handoff` after us,
+        // observe `State::Ready`, claim `QUEUED`, and enqueue the task itself.
+        if t.cpu().is_some() {
+            return (core::ptr::null_mut(), 0);
         }
-        // A task goes back to the CPU it last ran on if that CPU is still here:
-        // its address space and its data are warmest in that CPU's cache. A
-        // sleeping task has no such affinity — it slept on some CPU and its cache
-        // is cold wherever you put it.
+        if !t.move_to(task::NOWHERE, task::QUEUED) {
+            return (core::ptr::null_mut(), 0);
+        }
         let last = t.last_cpu();
         let cpu = match last {
             Some(c) if c < percpu::count() as u32 => c,
             _ => percpu::cpu_id(),
         };
-        // The `Box<Task>` is stable in the table, and this task is on no queue
-        // and no CPU, so the pointer stays valid until it is reaped.
-        ((&mut **t as *mut Task), cpu, false)
+        drop(_g);
+        ((&mut **t as *mut Task), cpu)
     });
-    if still_on_a_cpu {
-        return;
-    }
     if ptr.is_null() {
         return;
     }
     // A task that was on a sleeper list has to come off it, whichever CPU's list
     // it is on, or the list would hold a task that is already running.
     unsleep(id);
-    enqueue_from("wake", target, ptr);
+    push_claimed(target, ptr);
     // Somebody on the target CPU may be in `hlt` with nothing to do.
     kick_idle_cpu(target);
 }
@@ -940,15 +953,20 @@ pub fn on_tick() {
                 let Some(t) = s.tasks.get_mut(&expired[i]) else {
                     continue;
                 };
+                let _g = t.handoff.lock();
                 if t.state() != State::Sleeping {
                     continue;
                 }
                 t.set_state(State::Ready);
-                // Same as `wake`: a sleeper that is somehow still on a CPU is
-                // that CPU's to requeue, not ours.
+                // Same as `wake`: a sleeper still on a CPU will be queued by
+                // `finish_switch` after it acquires `t.handoff`.
                 if t.cpu().is_some() {
                     continue;
                 }
+                if !t.move_to(task::NOWHERE, task::QUEUED) {
+                    continue;
+                }
+                drop(_g);
                 due[n_due] = &mut **t as *mut Task;
                 n_due += 1;
             }
@@ -956,7 +974,7 @@ pub fn on_tick() {
     }
     let woken_any = n_due > 0;
     for i in 0..n_due {
-        enqueue_from("tick", percpu::cpu_id(), due[i]);
+        push_claimed(percpu::cpu_id(), due[i]);
     }
 
     let preempt = {

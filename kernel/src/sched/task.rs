@@ -1,6 +1,7 @@
 use alloc::boxed::Box;
 use alloc::vec;
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use spin::Mutex;
 
 use crate::arch::x86_64::context;
 use crate::mm::vmm::AddressSpace;
@@ -50,6 +51,11 @@ pub struct Task {
     /// The last CPU this task ran on, kept so that a woken task goes back where
     /// its cache is warm even when it is not on a CPU right now.
     last_seen: AtomicU32,
+    /// Serializes the `finish_switch` (leaving a CPU) vs `wake`/`on_tick`
+    /// handoff for this task so x86 TSO store-buffer reordering can never drop
+    /// a wakeup or double-enqueue a task. Strict leaf lock (always taken with
+    /// interrupts off, optionally under `SCHED`, never held across run queues).
+    pub handoff: Mutex<()>,
     /// Where this task is, in one word: nowhere, on a run queue, or running on a
     /// CPU. A runnable task is in exactly one place, and this is the one place
     /// that says where — one compare-and-swap, so every transition can be checked
@@ -190,6 +196,7 @@ impl Task {
             service: None,
             on_cpu: AtomicU32::new(NO_CPU),
             last_seen: AtomicU32::new(NO_CPU),
+            handoff: Mutex::new(()),
             placement: AtomicU8::new(NOWHERE),
             boot_stack: 0,
             is_idle: false,
@@ -221,6 +228,7 @@ impl Task {
             service: None,
             on_cpu: AtomicU32::new(NO_CPU),
             last_seen: AtomicU32::new(NO_CPU),
+            handoff: Mutex::new(()),
             placement: AtomicU8::new(NOWHERE),
             boot_stack: stack_top,
             is_idle,
