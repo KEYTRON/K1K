@@ -283,9 +283,18 @@ fn start_one(
     let mut grants: Vec<Grant> = Vec::new();
     let mut names: Vec<(String, u32)> = Vec::new();
     for cap in &entry.caps {
-        let grant = named_grant(cap).ok_or_else(|| format!("unknown capability '{}'", cap))?;
-        names.push((cap.clone(), grants.len() as u32));
-        grants.push(grant);
+        let (name, optional) = match cap.strip_prefix('?') {
+            Some(name) => (name, true),
+            None => (cap.as_str(), false),
+        };
+        match named_grant(name) {
+            Some(grant) => {
+                names.push((name.to_string(), grants.len() as u32));
+                grants.push(grant);
+            }
+            None if optional => {}
+            None => return Err(format!("unknown capability '{}'", name)),
+        }
     }
     // The service needs to know where its capabilities ended up.
     let args = format!("name={}\n{}", entry.name, manifest::caps_arg(&names));

@@ -163,7 +163,7 @@ test-libc:
 DISK_SERVICES = \
 	hello:HELLO.ELF:fs \
 	flaky:FLAKY.EOF:- \
-	sh:SH.ELF:fs,tty,console \
+	sh:SH.ELF:fs,?k1fs,tty,console \
 	chello:CHELLO.ELF:fs,console \
 	netget:NETGET.ELF:console,net \
 	warpcheck:WARPCHK.ELF:console,net \
@@ -279,8 +279,8 @@ test: test-iso $(DISK) $(K1FS_DISK) test-fat test-k1fs
 
 # The shell, typed to through the emulated keyboard: kbd (ring 3) decodes the
 # keys and sends them to sh, which answers on the console. Needs socat.
-test-shell: iso $(DISK)
-	@sh tools/shell-test.sh $(ISO) $(DISK) $(QEMUFLAGS)
+test-shell: iso $(DISK) $(K1FS_DISK)
+	@K1FS_DISK="$(K1FS_DISK)" sh tools/shell-test.sh $(ISO) $(DISK) $(QEMUFLAGS)
 
 # The same autotest under KVM, where the machine is the host: the TSC is the
 # host's own, and the HPET is the chipset's real one. Two things have to be asked

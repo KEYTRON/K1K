@@ -5,14 +5,29 @@
 # that the shell's answers appear on the serial console.
 #
 #   tools/shell-test.sh <k1k.iso> <disk.img> <qemu flags...>
+#
+# Set K1FS_DISK to attach a second NVMe volume.  The image is copied into the
+# temporary directory first, so the mutation tests never dirty the source.
 set -eu
+if [ "$#" -lt 2 ]; then
+    echo "usage: K1FS_DISK=<image> $0 <k1k.iso> <disk.img> <qemu flags...>" >&2
+    exit 2
+fi
 ISO="$1"; DISK="$2"; shift 2
+K1FS_DISK="${K1FS_DISK:-}"
 D="$(mktemp -d)"
 LOG="$D/serial.log"; MON="$D/mon.sock"
 QPID=""
 cleanup() { [ -n "$QPID" ] && kill "$QPID" 2>/dev/null || true; rm -rf "$D"; }
 trap cleanup EXIT
-fail() { echo "FAIL: $*" >&2; echo "--- serial tail:" >&2; tail -25 "$LOG" >&2; exit 1; }
+fail() { echo "FAIL: $*" >&2; echo "--- serial tail:" >&2; tail -25 "$LOG" >&2 2>/dev/null || true; exit 1; }
+
+if [ -n "$K1FS_DISK" ]; then
+    cp "$K1FS_DISK" "$D/k1fs.img"
+    set -- "$@" \
+        -drive "file=$D/k1fs.img,if=none,format=raw,id=nvme1" \
+        -device "nvme,drive=nvme1,serial=K1K-K1FS-0001"
+fi
 
 qemu-system-x86_64 -M q35 -cdrom "$ISO" -boot d -display none -serial "file:$LOG" \
     -monitor "unix:$MON,server,nowait" -no-reboot \
@@ -29,6 +44,19 @@ wait_for() {    # wait_for <fixed string> <seconds>
     return 1
 }
 
+# Wait for text written after byte offset $2.  Each command records its offset
+# before typing, which keeps the keyboard echo from satisfying an output check.
+wait_for_new() { # wait_for_new <fixed string> <byte offset> <seconds>
+    i=0
+    while [ "$i" -lt "$3" ]; do
+        if tail -c +"$(($2 + 1))" "$LOG" 2>/dev/null | grep -qF -- "$1"; then
+            return 0
+        fi
+        sleep 1; i=$((i + 1))
+    done
+    return 1
+}
+
 key() { echo "sendkey $1" | socat - "UNIX-CONNECT:$MON" >/dev/null 2>&1; sleep 0.12; }
 type_line() {   # type_line <text>: letters, digits, space, / . -
     text="$1"
@@ -36,31 +64,97 @@ type_line() {   # type_line <text>: letters, digits, space, / . -
         c="${text%"${text#?}"}"; text="${text#?}"
         case "$c" in
             ' ') key spc ;; '/') key slash ;; '.') key dot ;; '-') key minus ;;
+            [A-Z])
+                lower="$(printf '%s' "$c" | tr 'A-Z' 'a-z')"
+                key "shift-$lower"
+                ;;
             *) key "$c" ;;
         esac
     done
     key ret
 }
 
+MARK=0
+run_cmd() {
+    MARK="$(wc -c < "$LOG" | tr -d '[:space:]')"
+    type_line "$1"
+    wait_for_new 'k1k> ' "$MARK" 20 || fail "command did not finish: $1"
+}
+new_log() { tail -c +"$((MARK + 1))" "$LOG" 2>/dev/null; }
+expect_new() {
+    new_log | grep -qF -- "$1" || fail "$2"
+}
+expect_new_line() {
+    new_log | tr -d '\r' | grep -qFx -- "$1" || fail "$2"
+}
+expect_not_new() {
+    if new_log | grep -qF -- "$1"; then
+        fail "$2"
+    fi
+}
+
 wait_for 'k1k> ' 60 || fail "the shell never showed a prompt"
 echo "ok: the shell is up and shows its prompt"
 
-type_line "echo shell-works"
-wait_for 'shell-works' 15 || fail "echo"
+run_cmd "echo shell-works"
+expect_new_line 'shell-works' "echo"
 echo "ok: echo"
 
-type_line "cat /README.TXT"
-wait_for 'K1K disk image v1' 15 || fail "cat /README.TXT did not print the file"
+run_cmd "cat /README.TXT"
+expect_new 'K1K disk image v1' "cat /README.TXT did not print the file"
 echo "ok: cat reads a file through the file service"
 
-type_line "ls /SVC"
-wait_for 'SH.ELF' 15 || fail "ls /SVC did not list SH.ELF"
-grep -qF 'MANIFEST.TXT' "$LOG" || fail "ls /SVC did not list MANIFEST.TXT"
+run_cmd "ls /SVC"
+expect_new 'SH.ELF' "ls /SVC did not list SH.ELF"
+expect_new 'MANIFEST.TXT' "ls /SVC did not list MANIFEST.TXT"
 echo "ok: ls lists a directory"
 
-type_line "uptime"
-wait_for 'up ' 15 || fail "uptime"
-type_line "nosuchthing"
-wait_for 'nosuchthing: not a built-in command' 15 || fail "an unknown command was not reported"
+run_cmd "uptime"
+expect_new 'up ' "uptime"
+run_cmd "nosuchthing"
+expect_new 'nosuchthing: not a built-in command' "an unknown command was not reported"
 echo "ok: uptime, and an unknown command is reported"
+
+if [ -n "$K1FS_DISK" ]; then
+    run_cmd "date"
+    expect_new 'UTC' "date did not print a UTC timestamp"
+    echo "ok: date"
+
+    run_cmd "uname"
+    expect_new 'K1K' "uname did not print K1K"
+    expect_new 'x86_64 K1OS' "uname did not print the platform"
+    echo "ok: uname"
+
+    run_cmd "ls /"
+    expect_new 'k1fs/' "ls / did not show the virtual k1fs directory"
+    echo "ok: ls / shows both volumes"
+
+    run_cmd "cd /k1fs"
+    run_cmd "pwd"
+    expect_new '/k1fs' "cd /k1fs did not change the working directory"
+    run_cmd "ls"
+    expect_new 'README.k1fs' "ls in /k1fs did not list README.k1fs"
+    echo "ok: cd, pwd, and ls use the K1FS namespace"
+
+    run_cmd "mkdir /k1fs/srv"
+    run_cmd "write /k1fs/srv/hello.conf port8080"
+    run_cmd "cat /k1fs/srv/hello.conf"
+    expect_new 'port8080' "write/cat did not preserve port8080"
+    echo "ok: mkdir, write, and cat on K1FS"
+
+    run_cmd "mv /k1fs/srv/hello.conf /k1fs/srv/app.conf"
+    run_cmd "cat /k1fs/srv/app.conf"
+    expect_new 'port8080' "mv did not preserve the file contents"
+    echo "ok: mv within K1FS"
+
+    run_cmd "rm /k1fs/srv/app.conf"
+    run_cmd "rmdir /k1fs/srv"
+    run_cmd "ls /k1fs"
+    expect_new 'README.k1fs' "K1FS root disappeared during cleanup"
+    expect_not_new 'srv' "rm/rmdir left /k1fs/srv behind"
+    echo "ok: rm and rmdir on K1FS"
+else
+    echo "ok: K1FS checks skipped (set K1FS_DISK to enable them)"
+fi
+
 echo "shell-test: all passed"

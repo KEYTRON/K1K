@@ -1,13 +1,13 @@
-//! sh — the first shell on K1K, an ordinary ring-3 service.
+//! sh — the interactive ring-3 shell on K1K.
 //!
-//! It has no authority of its own beyond what its manifest line gives it: `tty`
-//! (the keys the keyboard driver sends), `console` (raw text out) and `fs` (the
-//! file service). Everything it can do is built from those three, so a shell
-//! that crashes takes nothing with it and the supervisor starts a new one.
+//! The shell has no authority of its own beyond its manifest grants.  `fs`
+//! provides the FAT16 compatibility volume, while the optional `k1fs` grant
+//! provides a second, native volume mounted at `/k1fs`.  Paths are normalized
+//! in that virtual namespace before they are sent to either file service.
 //!
 //! It reads one key at a time, edits the line itself (echo, backspace) and runs
-//! a handful of built-in commands. Programs are not started from here yet:
-//! that needs `control`, and a C library and a process model first.
+//! built-in commands.  Programs are not started from here yet: that needs
+//! `control`, and a C library and a process model first.
 #![no_std]
 #![no_main]
 
@@ -17,12 +17,18 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use k1k_rt::file::FileClient;
-use k1k_rt::fsproto::DirRec;
-use k1k_rt::{Cap, granted, heap_stats, info, log, recv};
+use k1k_rt::file::{FileClient, Utf8DirEntry};
+use k1k_rt::fsproto::{self, MAX_PATH};
+use k1k_rt::{Cap, Error, granted, heap_stats, info, log, recv};
 
 const PROMPT: &str = "k1k> ";
-const MAX_LINE: usize = 200;
+const MAX_LINE: usize = 512;
+const CLIENT_PAGES: usize = 16;
+const CAT_PREVIEW: usize = 4096;
+/// A create request carries its payload in the same 16-page client buffer as
+/// the path and request header.  Leave ample room for both, and refuse a
+/// larger copy rather than growing the shell heap without bound.
+const COPY_LIMIT: usize = 65_000;
 
 struct Term {
     console: Cap,
@@ -32,10 +38,45 @@ impl Term {
     fn put(&self, s: &str) {
         let _ = k1k_rt::console_write(self.console, s.as_bytes());
     }
+
     fn line(&self, s: &str) {
         self.put(s);
         self.put("\n");
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Volume {
+    Fat16,
+    K1fs,
+}
+
+impl Volume {
+    fn name(self) -> &'static str {
+        match self {
+            Volume::Fat16 => "fat16",
+            Volume::K1fs => "k1fs",
+        }
+    }
+
+    fn cap_name(self) -> &'static str {
+        match self {
+            Volume::Fat16 => "fs",
+            Volume::K1fs => "k1fs",
+        }
+    }
+}
+
+/// A normalized path in the shell namespace and its native equivalent.
+struct Resolved {
+    volume: Volume,
+    native: String,
+    virtual_path: String,
+}
+
+struct ReadPreview {
+    bytes: Vec<u8>,
+    truncated: bool,
 }
 
 fn main() -> ! {
@@ -44,12 +85,14 @@ fn main() -> ! {
         k1k_rt::exit(1);
     };
     let fs = granted("fs");
+    let k1fs = granted("k1fs");
     let term = Term { console };
     log!("shell online (ring 3, task {})", info().task_id);
     term.line("");
     term.line("K1K shell. Type 'help'.");
     term.put(PROMPT);
 
+    let mut cwd = String::from("/");
     let mut line = String::new();
     loop {
         let Ok(msg) = recv(tty) else {
@@ -59,7 +102,7 @@ fn main() -> ! {
         match msg.words[0] as u8 {
             b'\n' | b'\r' => {
                 term.put("\n");
-                run(&term, fs, line.trim());
+                run(&term, fs, k1fs, &mut cwd, line.trim());
                 line.clear();
                 term.put(PROMPT);
             }
@@ -78,28 +121,102 @@ fn main() -> ! {
     }
 }
 
-fn run(term: &Term, fs: Option<Cap>, line: &str) {
-    let (cmd, rest) = match line.split_once(' ') {
-        Some((c, r)) => (c, r.trim()),
+/// Split a command line at its first whitespace character.  The returned rest
+/// has leading whitespace removed, so commands can tolerate repeated spaces.
+fn split_word(line: &str) -> (&str, &str) {
+    let line = line.trim_start();
+    match line.find(|c: char| c.is_whitespace()) {
+        Some(i) => (&line[..i], line[i..].trim_start()),
         None => (line, ""),
-    };
+    }
+}
+
+fn two_paths(rest: &str) -> Option<(&str, &str)> {
+    let (first, rest) = split_word(rest);
+    let (second, extra) = split_word(rest);
+    if first.is_empty() || second.is_empty() || !extra.is_empty() {
+        None
+    } else {
+        Some((first, second))
+    }
+}
+
+fn run(term: &Term, fs: Option<Cap>, k1fs: Option<Cap>, cwd: &mut String, line: &str) {
+    let (cmd, rest) = split_word(line);
     match cmd {
         "" => {}
-        "help" => {
-            term.line("help            this list");
-            term.line("echo <text>     print text");
-            term.line("ls [path]       list a directory (default /)");
-            term.line("cat <path>      print a file");
-            term.line("uptime          time since boot");
-            term.line("mem             heap of this shell");
-            term.line("ver             what this is");
+        "help" => help(term),
+        "pwd" => term.line(cwd),
+        "cd" => cd(term, fs, k1fs, cwd, rest),
+        "ls" => {
+            let input = if rest.is_empty() { cwd.as_str() } else { rest };
+            let Some(path) = path_or_report(term, "ls", cwd, input) else {
+                return;
+            };
+            let add_k1fs = k1fs.is_some() && path.virtual_path == "/";
+            let _ = with_vol(term, fs, k1fs, path.volume, |c| {
+                list_dir(term, c, &path, add_k1fs)
+            });
         }
-        "echo" => term.line(rest),
-        "ver" => term.line(&format!(
-            "K1K {} - shell, task {}",
-            env!("CARGO_PKG_VERSION"),
-            info().task_id
-        )),
+        "cat" => {
+            let Some(path) = required_path(term, "cat", cwd, rest) else {
+                return;
+            };
+            cat(term, fs, k1fs, &path);
+        }
+        "write" => write_command(term, fs, k1fs, cwd, rest),
+        "touch" => {
+            let Some(path) = required_path(term, "touch", cwd, rest) else {
+                return;
+            };
+            let result = with_vol(term, fs, k1fs, path.volume, |c| {
+                c.create(&path.native, b"", false)
+            });
+            match result {
+                Some(Ok(())) | Some(Err(fsproto::EXISTS)) => {}
+                Some(Err(status)) => report_status(term, "touch", &path.virtual_path, status),
+                None => {}
+            }
+        }
+        "mkdir" => {
+            let Some(path) = required_path(term, "mkdir", cwd, rest) else {
+                return;
+            };
+            let result = with_vol(term, fs, k1fs, path.volume, |c| c.mkdir(&path.native));
+            mutation_result(term, "mkdir", &path.virtual_path, result);
+        }
+        "rm" => {
+            let Some(path) = required_path(term, "rm", cwd, rest) else {
+                return;
+            };
+            let result = with_vol(term, fs, k1fs, path.volume, |c| c.unlink(&path.native));
+            mutation_result(term, "rm", &path.virtual_path, result);
+        }
+        "rmdir" => rmdir(term, fs, k1fs, cwd, rest),
+        "mv" => mv(term, fs, k1fs, cwd, rest),
+        "cp" => cp(term, fs, k1fs, cwd, rest),
+        "stat" => {
+            let Some(path) = required_path(term, "stat", cwd, rest) else {
+                return;
+            };
+            let _ = with_vol(term, fs, k1fs, path.volume, |c| {
+                match c.stat(&path.native) {
+                    Ok(st) => {
+                        let kind = if st.is_dir { "dir" } else { "file" };
+                        term.line(&format!(
+                            "{}: {} {} B {}",
+                            path.virtual_path,
+                            kind,
+                            st.size,
+                            path.volume.name()
+                        ));
+                    }
+                    Err(e) => report_io(term, "stat", &path.virtual_path, e),
+                }
+            });
+        }
+        "date" => print_date(term),
+        "uname" => term.line(&format!("K1K {} x86_64 K1OS", env!("CARGO_PKG_VERSION"))),
         "uptime" => {
             let ms = info().uptime_ms;
             term.line(&format!("up {}.{:03} s", ms / 1000, ms % 1000));
@@ -108,91 +225,449 @@ fn run(term: &Term, fs: Option<Cap>, line: &str) {
             let h = heap_stats();
             term.line(&format!("heap: {} B in {} block(s)", h.in_use, h.live));
         }
-        "ls" => with_fs(term, fs, |c| {
-            ls(term, c, if rest.is_empty() { "/" } else { rest })
-        }),
-        "cat" if rest.is_empty() => term.line("usage: cat <path>"),
-        "cat" => with_fs(term, fs, |c| cat(term, c, rest)),
+        "ver" => term.line(&format!(
+            "K1K {} - shell, task {}",
+            env!("CARGO_PKG_VERSION"),
+            info().task_id
+        )),
+        "clear" => term.put("\x1b[2J\x1b[H"),
+        "echo" => term.line(rest),
         other => term.line(&format!("{}: not a built-in command (try 'help')", other)),
     }
 }
 
-/// A connection to the file service for the length of one command. The server
-/// takes one client at a time, so a shell that kept its connection would keep
-/// every other service out.
-fn with_fs(term: &Term, fs: Option<Cap>, f: impl FnOnce(&FileClient)) {
-    let Some(ep) = fs else {
-        term.line("no 'fs' capability in my manifest entry");
+fn help(term: &Term) {
+    term.line("help                 this list");
+    term.line("pwd                  print working directory");
+    term.line("cd [path]            change directory (default /)");
+    term.line("ls [path]            list directory (default cwd)");
+    term.line("cat <path>           print a text preview (up to 4096 B)");
+    term.line("write <path> <text>  create or replace a file");
+    term.line("touch <path>         create an empty file if missing");
+    term.line("mkdir <path>         create a directory");
+    term.line("rm <path>            remove a regular file");
+    term.line("rmdir <path>         remove an empty directory");
+    term.line("mv <src> <dst>       rename within one volume");
+    term.line("cp <src> <dst>       copy a file, including across volumes");
+    term.line("stat <path>          show type, size and backing volume");
+    term.line("date                 print UTC wall-clock time");
+    term.line("uname                print system information");
+    term.line("uptime               time since boot");
+    term.line("mem                  heap of this shell");
+    term.line("ver                  version and task id");
+    term.line("clear                clear the terminal");
+    term.line("echo <text>          print text");
+}
+
+fn required_path<'a>(term: &Term, command: &str, cwd: &str, rest: &'a str) -> Option<Resolved> {
+    if rest.is_empty() {
+        term.line(&format!("usage: {} <path>", command));
+        return None;
+    }
+    path_or_report(term, command, cwd, rest)
+}
+
+fn path_or_report(term: &Term, command: &str, cwd: &str, input: &str) -> Option<Resolved> {
+    match resolve(cwd, input) {
+        Ok(path) => Some(path),
+        Err(why) => {
+            term.line(&format!("{}: {}", command, why));
+            None
+        }
+    }
+}
+
+/// Resolve `.` and `..` in the virtual namespace, then strip the `/k1fs`
+/// mount prefix for the native K1FS request.  `..` at `/` is deliberately
+/// clamped, and a relative path is always based on the current directory.
+fn resolve(cwd: &str, input: &str) -> Result<Resolved, &'static str> {
+    let mut combined = String::new();
+    if input.is_empty() {
+        combined.push_str(cwd);
+    } else if input.starts_with('/') {
+        combined.push_str(input);
+    } else {
+        combined.push_str(cwd);
+        if !combined.ends_with('/') {
+            combined.push('/');
+        }
+        combined.push_str(input);
+    }
+
+    let mut components: Vec<&str> = Vec::new();
+    for component in combined.split('/') {
+        match component {
+            "" | "." => {}
+            ".." => {
+                components.pop();
+            }
+            _ => components.push(component),
+        }
+    }
+
+    let mut virtual_path = String::from("/");
+    for (i, component) in components.iter().enumerate() {
+        if i > 0 {
+            virtual_path.push('/');
+        }
+        virtual_path.push_str(component);
+    }
+
+    let volume = if virtual_path == "/k1fs" || virtual_path.starts_with("/k1fs/") {
+        Volume::K1fs
+    } else {
+        Volume::Fat16
+    };
+    let native = match volume {
+        Volume::Fat16 => virtual_path.clone(),
+        Volume::K1fs if virtual_path == "/k1fs" => String::from("/"),
+        Volume::K1fs => {
+            let mut path = String::from("/");
+            if let Some(rest) = virtual_path.strip_prefix("/k1fs/") {
+                path.push_str(rest);
+            }
+            path
+        }
+    };
+    if native.len() > MAX_PATH {
+        return Err("path too long");
+    }
+    Ok(Resolved {
+        volume,
+        native,
+        virtual_path,
+    })
+}
+
+fn cd(term: &Term, fs: Option<Cap>, k1fs: Option<Cap>, cwd: &mut String, rest: &str) {
+    let input = if rest.is_empty() { "/" } else { rest };
+    let Some(path) = path_or_report(term, "cd", cwd, input) else {
         return;
     };
-    match FileClient::new(ep, 16) {
-        Ok(mut c) => {
-            f(&c);
-            c.disconnect();
+    let valid = with_vol(term, fs, k1fs, path.volume, |c| {
+        match c.stat(&path.native) {
+            Ok(st) if st.is_dir => true,
+            Ok(_) => {
+                term.line(&format!("cd: {}: not a directory", path.virtual_path));
+                false
+            }
+            Err(e) => {
+                report_io(term, "cd", &path.virtual_path, e);
+                false
+            }
         }
-        Err(e) => term.line(&format!("cannot reach the file service: {:?}", e)),
+    });
+    if valid == Some(true) {
+        cwd.clear();
+        cwd.push_str(&path.virtual_path);
     }
 }
 
-fn ls(term: &Term, fs: &FileClient, path: &str) {
-    let mut entries = [DirRec {
-        name: [0; 11],
-        attr: 0,
-        size: 0,
-    }; 32];
-    match fs.list(path, &mut entries) {
-        Ok(n) => {
-            for e in entries.iter().take(n) {
-                let mut buf = [0u8; 13];
-                let name = e.display(&mut buf);
-                if e.attr & 0x10 != 0 {
-                    term.line(&format!("{}/", name));
-                } else {
-                    term.line(&format!("{:<14}{} B", name, e.size));
-                }
+/// A connection to one file service for the length of one operation.  The
+/// servers take one client at a time, so a shell that kept its connection
+/// would keep every other service out.
+fn with_vol<T>(
+    term: &Term,
+    fs: Option<Cap>,
+    k1fs: Option<Cap>,
+    volume: Volume,
+    f: impl FnOnce(&FileClient) -> T,
+) -> Option<T> {
+    let ep = match volume {
+        Volume::Fat16 => fs,
+        Volume::K1fs => k1fs,
+    };
+    let Some(ep) = ep else {
+        term.line(&format!(
+            "no '{}' capability in my manifest entry",
+            volume.cap_name()
+        ));
+        return None;
+    };
+    match FileClient::new(ep, CLIENT_PAGES) {
+        Ok(mut client) => {
+            let result = f(&client);
+            client.disconnect();
+            Some(result)
+        }
+        Err(e) => {
+            term.line(&format!(
+                "cannot reach the {} service: {:?}",
+                volume.cap_name(),
+                e
+            ));
+            None
+        }
+    }
+}
+
+fn list_dir(term: &Term, client: &FileClient, path: &Resolved, add_k1fs: bool) {
+    match client.list_utf8(&path.native) {
+        Ok(mut entries) => {
+            if add_k1fs {
+                entries.push(Utf8DirEntry {
+                    name: String::from("k1fs"),
+                    is_dir: true,
+                    size: 0,
+                });
             }
-            if n == 0 {
+            entries.sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+            if entries.is_empty() {
                 term.line("(empty)");
             }
+            for entry in &entries {
+                if entry.is_dir {
+                    let name = format!("{}/", entry.name);
+                    term.line(&format!("{:<14}", name));
+                } else {
+                    term.line(&format!("{:<14}{} B", entry.name, entry.size));
+                }
+            }
         }
-        Err(e) => term.line(&format!("ls: {}: {:?}", path, e)),
+        Err(status) => report_status(term, "ls", &path.virtual_path, status),
     }
 }
 
-fn cat(term: &Term, fs: &FileClient, path: &str) {
-    let file = match fs.open(path) {
-        Ok(f) => f,
-        Err(e) => {
-            term.line(&format!("cat: {}: {:?}", path, e));
-            return;
+/// Read at most `limit + 1` bytes, closing the handle on every path.  The
+/// extra byte lets callers distinguish an exact-limit file from a truncated
+/// one without reading an unbounded file into the shell heap.
+fn read_up_to(client: &FileClient, path: &str, limit: usize) -> Result<ReadPreview, Error> {
+    let file = client.open(path)?;
+    let read_limit = limit.saturating_add(1);
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 1024];
+    let mut offset = 0u64;
+    let mut failure = None;
+    while bytes.len() < read_limit {
+        let want = (read_limit - bytes.len()).min(chunk.len());
+        match client.read(file, offset, &mut chunk[..want]) {
+            Ok(0) => break,
+            Ok(n) => {
+                bytes.extend_from_slice(&chunk[..n]);
+                offset = offset.saturating_add(n as u64);
+            }
+            Err(e) => {
+                failure = Some(e);
+                break;
+            }
         }
+    }
+    let _ = client.close(file);
+    if let Some(e) = failure {
+        return Err(e);
+    }
+    let truncated = bytes.len() > limit;
+    if truncated {
+        bytes.truncate(limit);
+    }
+    Ok(ReadPreview { bytes, truncated })
+}
+
+fn cat(term: &Term, fs: Option<Cap>, k1fs: Option<Cap>, path: &Resolved) {
+    let result = with_vol(term, fs, k1fs, path.volume, |c| {
+        read_up_to(c, &path.native, CAT_PREVIEW)
+    });
+    let Some(result) = result else {
+        return;
     };
-    let mut text = Vec::new();
-    match fs.read_all(file, &mut text) {
-        Ok(_) => {
-            // Text only: anything else would drive the console with raw bytes.
-            let shown: String = text
-                .iter()
-                .take(2048)
-                .map(|&b| {
-                    if b == b'\n' || (0x20..0x7f).contains(&b) {
-                        b as char
-                    } else {
-                        '.'
-                    }
-                })
-                .collect();
+    match result {
+        Ok(preview) => {
+            let mut shown = String::new();
+            for &b in &preview.bytes {
+                shown.push(if b == b'\n' || (0x20..=0x7e).contains(&b) {
+                    b as char
+                } else {
+                    '.'
+                });
+            }
             term.put(&shown);
             if !shown.ends_with('\n') {
                 term.put("\n");
             }
-            if text.len() > 2048 {
-                term.line(&format!("... ({} B in all)", text.len()));
+            if preview.truncated {
+                term.line("... (preview truncated)");
             }
         }
-        Err(e) => term.line(&format!("cat: read failed: {:?}", e)),
+        Err(e) => report_io(term, "cat", &path.virtual_path, e),
     }
-    let _ = fs.close(file);
+}
+
+fn write_command(term: &Term, fs: Option<Cap>, k1fs: Option<Cap>, cwd: &str, rest: &str) {
+    let (name, text) = split_word(rest);
+    if name.is_empty() || text.is_empty() {
+        term.line("usage: write <path> <text>");
+        return;
+    }
+    let Some(path) = path_or_report(term, "write", cwd, name) else {
+        return;
+    };
+    let mut data = Vec::new();
+    data.extend_from_slice(text.as_bytes());
+    data.push(b'\n');
+    let result = with_vol(term, fs, k1fs, path.volume, |c| {
+        c.create(&path.native, &data, true)
+    });
+    mutation_result(term, "write", &path.virtual_path, result);
+}
+
+fn rmdir(term: &Term, fs: Option<Cap>, k1fs: Option<Cap>, cwd: &str, rest: &str) {
+    let Some(path) = required_path(term, "rmdir", cwd, rest) else {
+        return;
+    };
+    if path.volume == Volume::Fat16 {
+        // FAT16 has no RMDIR operation.  Stat first so a file still gets a
+        // useful NOTDIR answer instead of being reported as an empty dir.
+        let result = with_vol(term, fs, k1fs, path.volume, |c| c.stat(&path.native));
+        match result {
+            Some(Ok(st)) if !st.is_dir => {
+                term.line(&format!("rmdir: {}: not a directory", path.virtual_path));
+            }
+            Some(Ok(_)) => term.line(&format!(
+                "rmdir: {}: not supported on fat16",
+                path.virtual_path
+            )),
+            Some(Err(e)) => report_io(term, "rmdir", &path.virtual_path, e),
+            None => {}
+        }
+        return;
+    }
+    let result = with_vol(term, fs, k1fs, path.volume, |c| c.rmdir(&path.native));
+    match result {
+        Some(Ok(())) => {}
+        Some(Err(fsproto::NOTEMPTY)) => {
+            term.line(&format!(
+                "rmdir: {}: directory not empty",
+                path.virtual_path
+            ));
+        }
+        Some(Err(fsproto::NOTDIR)) => {
+            term.line(&format!("rmdir: {}: not a directory", path.virtual_path));
+        }
+        Some(Err(fsproto::INVAL)) => {
+            term.line(&format!(
+                "rmdir: {}: cannot remove the root",
+                path.virtual_path
+            ));
+        }
+        Some(Err(status)) => report_status(term, "rmdir", &path.virtual_path, status),
+        None => {}
+    }
+}
+
+fn mv(term: &Term, fs: Option<Cap>, k1fs: Option<Cap>, cwd: &str, rest: &str) {
+    let Some((source, destination)) = two_paths(rest) else {
+        term.line("usage: mv <src> <dst>");
+        return;
+    };
+    let Some(source) = path_or_report(term, "mv", cwd, source) else {
+        return;
+    };
+    let Some(destination) = path_or_report(term, "mv", cwd, destination) else {
+        return;
+    };
+    if source.volume != destination.volume {
+        term.line(&format!(
+            "mv: cross-volume move from {} to {} is not supported (use cp)",
+            source.volume.name(),
+            destination.volume.name()
+        ));
+        return;
+    }
+    let result = with_vol(term, fs, k1fs, source.volume, |c| {
+        c.rename(&source.native, &destination.native)
+    });
+    mutation_result(term, "mv", &source.virtual_path, result);
+}
+
+fn cp(term: &Term, fs: Option<Cap>, k1fs: Option<Cap>, cwd: &str, rest: &str) {
+    let Some((source, destination)) = two_paths(rest) else {
+        term.line("usage: cp <src> <dst>");
+        return;
+    };
+    let Some(source) = path_or_report(term, "cp", cwd, source) else {
+        return;
+    };
+    let Some(destination) = path_or_report(term, "cp", cwd, destination) else {
+        return;
+    };
+    let result = with_vol(term, fs, k1fs, source.volume, |c| {
+        read_up_to(c, &source.native, COPY_LIMIT)
+    });
+    let Some(result) = result else {
+        return;
+    };
+    let preview = match result {
+        Ok(preview) => preview,
+        Err(e) => {
+            report_io(term, "cp", &source.virtual_path, e);
+            return;
+        }
+    };
+    if preview.truncated {
+        term.line(&format!(
+            "cp: {}: file too large for one create request",
+            source.virtual_path
+        ));
+        return;
+    }
+    let result = with_vol(term, fs, k1fs, destination.volume, |c| {
+        c.create(&destination.native, &preview.bytes, true)
+    });
+    mutation_result(term, "cp", &destination.virtual_path, result);
+}
+
+fn mutation_result(term: &Term, command: &str, path: &str, result: Option<Result<(), u64>>) {
+    match result {
+        Some(Ok(())) => {}
+        Some(Err(status)) => report_status(term, command, path, status),
+        None => {}
+    }
+}
+
+fn report_status(term: &Term, command: &str, path: &str, status: u64) {
+    term.line(&format!(
+        "{}: {}: {}",
+        command,
+        path,
+        fsproto::status_name(status)
+    ));
+}
+
+fn report_io(term: &Term, command: &str, path: &str, error: Error) {
+    term.line(&format!("{}: {}: {:?}", command, path, error));
+}
+
+/// Civil date from days since 1970-01-01, using the proleptic Gregorian
+/// calendar (Howard Hinnant's civil-from-days algorithm).  i128 keeps the
+/// intermediate era calculations safe for every u64 Unix timestamp.
+fn civil_from_days(days: u64) -> (u64, u64, u64) {
+    let z = days as i128 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    if month <= 2 {
+        year += 1;
+    }
+    (year as u64, month as u64, day as u64)
+}
+
+fn print_date(term: &Term) {
+    let seconds = k1k_rt::clock_realtime();
+    let days = seconds / 86_400;
+    let within_day = seconds % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    let hour = within_day / 3_600;
+    let minute = (within_day % 3_600) / 60;
+    let second = within_day % 60;
+    term.line(&format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+        year, month, day, hour, minute, second
+    ));
 }
 
 k1k_rt::main!(main);
