@@ -17,8 +17,10 @@ start)
     mkdir -p "$dir"
     rm -f "$dir/k1srv-probe.ok" "$dir/k1srv-probe.pid"
     python3 - "$dir" "$port" "$udp_port" >"$dir/k1srv-probe.log" 2>&1 <<'PY' &
+import json
 import pathlib
 import socket
+import subprocess
 import sys
 import time
 import urllib.request
@@ -58,6 +60,20 @@ while time.monotonic() < deadline:
             listing = response.read()
             if response.status != 200 or b"README.k1fs" not in listing:
                 raise OSError("unexpected /k1fs response")
+        metrics = json.loads(subprocess.check_output([
+            "curl", "--fail", "--silent", "--show-error", "--max-time", "0.5",
+            f"http://127.0.0.1:{port}/metrics",
+        ]))
+        if not any(socket.inet_aton(metrics["net_ip"])):
+            raise OSError("unexpected network IP")
+        for key in ("net_rx_packets", "net_tx_packets", "net_rx_bytes", "net_tx_bytes",
+                    "net_tcp_active", "net_udp_active", "net_socket_count",
+                    "k1fs_block_size", "k1fs_blocks_total", "uptime_ms"):
+            if type(metrics[key]) is not int or metrics[key] <= 0:
+                raise OSError(f"invalid metric {key}")
+        if (type(metrics["k1fs_blocks_free"]) is not int
+                or not 0 <= metrics["k1fs_blocks_free"] <= metrics["k1fs_blocks_total"]):
+            raise OSError("invalid free block count")
         check_udp()
         (build / "k1srv-probe.ok").write_text("ok\n")
         sys.exit(0)

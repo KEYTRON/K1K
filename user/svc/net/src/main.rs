@@ -199,7 +199,7 @@ fn main() -> ! {
         None => log!("dns: no local fixture answer for k1k.test"),
     }
 
-    serve(&mut net, lease.dns, gateway, irq_notify)
+    serve(&mut net, lease.dns, gateway, lease.mask, irq_notify)
 }
 
 /// Slot 0 is the device, slot 1 the request endpoint.
@@ -290,6 +290,7 @@ struct Service<'a> {
     net: &'a mut Stack,
     dns_server: stack::Ip,
     gateway: stack::Ip,
+    mask: stack::Ip,
     pool: TcpPool,
     udp: UdpPool,
     irq_notify: Option<Cap>,
@@ -303,12 +304,14 @@ impl<'a> Service<'a> {
         net: &'a mut Stack,
         dns_server: stack::Ip,
         gateway: stack::Ip,
+        mask: stack::Ip,
         irq_notify: Option<Cap>,
     ) -> Service<'a> {
         Service {
             net,
             dns_server,
             gateway,
+            mask,
             pool: TcpPool::new(),
             udp: UdpPool::new(),
             irq_notify,
@@ -579,6 +582,7 @@ impl<'a> Service<'a> {
         }
 
         match op {
+            p::OP_INFO | p::OP_SOCKS => self.telemetry(idx, op, m.words[1] as usize),
             p::REGISTER_BUF => match m.cap.map(|c| mem_map(c, true)) {
                 Some(Ok(ptr)) if arg > 0 && arg <= 1024 => {
                     if let Some(c) = self.clients[idx].as_mut() {
@@ -811,6 +815,73 @@ impl<'a> Service<'a> {
                 self.reply_client(idx, p::STATUS_ERR, 0, 0);
             }
         }
+    }
+
+    fn telemetry(&self, idx: usize, op: u64, max: usize) {
+        use netproto as p;
+        let Some((ptr, len)) = self.clients[idx].as_ref().and_then(|c| c.buf) else {
+            self.reply_client(idx, p::STATUS_ERR, 0, 0);
+            return;
+        };
+        let buf = unsafe { core::slice::from_raw_parts_mut(ptr, len) };
+        let tcp = (0..MAX_SOCKS)
+            .filter_map(|id| self.pool.info(id))
+            .filter(|s| !matches!(s.state, State::Closed | State::Reset));
+        let udp = (0..MAX_UDP_SOCKS).filter_map(|id| self.udp.info(id));
+        if op == p::OP_INFO {
+            let info = p::NetInfo {
+                ip: self.net.ip,
+                mask: self.mask,
+                gateway: self.gateway,
+                dns: self.dns_server,
+                mac: self.net.nic.mac,
+                rx_packets: self.net.nic.rx_packets,
+                tx_packets: self.net.nic.tx_packets,
+                rx_bytes: self.net.nic.rx_bytes,
+                tx_bytes: self.net.nic.tx_bytes,
+                tcp_active: tcp.count() as u32,
+                udp_active: udp.count() as u32,
+                msix_enabled: u8::from(self.irq_notify.is_some()),
+            };
+            if info.encode(buf) {
+                self.reply_client(idx, p::STATUS_OK, p::NetInfo::WIRE_SIZE as u64, 0);
+            } else {
+                self.reply_client(idx, p::STATUS_ERR, 0, 0);
+            }
+            return;
+        }
+        let entries = tcp
+            .map(|s| p::SockEntry {
+                proto: 6,
+                state: match s.state {
+                    State::Closed => p::SOCK_CLOSED,
+                    State::Listen => p::SOCK_LISTEN,
+                    State::SynSent => p::SOCK_SYN_SENT,
+                    State::SynReceived => p::SOCK_SYN_RECEIVED,
+                    State::Established => p::SOCK_ESTABLISHED,
+                    State::FinWait => p::SOCK_FIN_WAIT,
+                    State::Reset => p::SOCK_RESET,
+                },
+                local_port: s.local_port,
+                remote_ip: s.remote_ip,
+                remote_port: s.remote_port,
+            })
+            .chain(udp.map(|(_, port)| p::SockEntry {
+                proto: 17,
+                state: p::SOCK_BOUND,
+                local_port: port,
+                remote_ip: [0; 4],
+                remote_port: 0,
+            }));
+        let mut count = 0;
+        for (entry, dst) in entries
+            .take(max)
+            .zip(buf.chunks_exact_mut(p::SockEntry::WIRE_SIZE))
+        {
+            entry.encode(dst);
+            count += 1;
+        }
+        self.reply_client(idx, p::STATUS_OK, count, 0);
     }
 
     fn owns_socket(&self, client: usize, sock: usize) -> bool {
@@ -1164,8 +1235,14 @@ impl<'a> Service<'a> {
 }
 
 /// Answer ARP and ping, and serve TCP/UDP/DNS requests for multiple clients.
-fn serve(net: &mut Stack, dns_server: stack::Ip, gateway: stack::Ip, irq_notify: Option<Cap>) -> ! {
-    Service::new(net, dns_server, gateway, irq_notify).run()
+fn serve(
+    net: &mut Stack,
+    dns_server: stack::Ip,
+    gateway: stack::Ip,
+    mask: stack::Ip,
+    irq_notify: Option<Cap>,
+) -> ! {
+    Service::new(net, dns_server, gateway, mask, irq_notify).run()
 }
 
 k1k_rt::main!(main);

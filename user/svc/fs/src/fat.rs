@@ -253,6 +253,20 @@ impl Fat {
         Ok(u16_at(&self.sector, off % 512))
     }
 
+    /// Count free data clusters using the current FAT (including cached writes).
+    pub fn free_clusters(&mut self, dev: &mut dyn BlockDevice) -> Result<u64, ()> {
+        if self.kind != FatKind::Fat16 {
+            return Err(());
+        }
+        let mut free = 0;
+        for cluster in 2..=self.total_clusters + 1 {
+            if self.fat16_value(dev, cluster)? == 0 {
+                free += 1;
+            }
+        }
+        Ok(free)
+    }
+
     /// Store a FAT16 link in every on-disk mirror. FAT is updated before a
     /// directory entry points at the cluster, so an interrupted create leaks
     /// at worst; it must never turn a live file into a dangling entry.

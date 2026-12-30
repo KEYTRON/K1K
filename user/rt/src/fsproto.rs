@@ -72,6 +72,44 @@ pub const LIST2: u64 = 14;
 /// Request block `[path_off, path_len]`. Removes one empty directory.
 pub const RMDIR: u64 = 15;
 
+/// Request block `[0]`; returns a 24-byte record at DATA_OFF.
+pub const OP_STATFS: u64 = 16;
+pub const FS_KIND_FAT16: u32 = 1;
+pub const FS_KIND_K1FS: u32 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatFs {
+    pub block_size: u32,
+    pub total_blocks: u64,
+    pub free_blocks: u64,
+    pub fs_kind: u32,
+}
+
+impl StatFs {
+    pub const WIRE_SIZE: usize = 24;
+
+    pub fn write_reply(&self, buf: &mut [u8]) -> (u64, u64, u64) {
+        let Some(dst) = buf.get_mut(DATA_OFF..DATA_OFF + Self::WIRE_SIZE) else {
+            return (NOSPC, 0, 0);
+        };
+        dst[0..4].copy_from_slice(&self.block_size.to_le_bytes());
+        dst[4..8].copy_from_slice(&self.fs_kind.to_le_bytes());
+        dst[8..16].copy_from_slice(&self.total_blocks.to_le_bytes());
+        dst[16..24].copy_from_slice(&self.free_blocks.to_le_bytes());
+        (OK, Self::WIRE_SIZE as u64, 0)
+    }
+
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        let src = buf.get(DATA_OFF..DATA_OFF + Self::WIRE_SIZE)?;
+        Some(Self {
+            block_size: u32::from_le_bytes(src[0..4].try_into().ok()?),
+            fs_kind: u32::from_le_bytes(src[4..8].try_into().ok()?),
+            total_blocks: u64::from_le_bytes(src[8..16].try_into().ok()?),
+            free_blocks: u64::from_le_bytes(src[16..24].try_into().ok()?),
+        })
+    }
+}
+
 /// Reply status codes, in `w0`. Anything but [`OK`] leaves `w1`/`w2` unset.
 pub const OK: u64 = 0;
 pub const NOENT: u64 = 1;

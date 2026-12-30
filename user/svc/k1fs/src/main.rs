@@ -218,6 +218,13 @@ fn dispatch(
         OPEN => op_open(fs, dev, open, buf),
         READ => op_read(fs, dev, open, buf),
         STAT => op_stat(fs, dev, buf),
+        OP_STATFS => StatFs {
+            block_size: BLOCK as u32,
+            total_blocks: fs.sb.total_blocks,
+            free_blocks: fs.free_count(),
+            fs_kind: FS_KIND_K1FS,
+        }
+        .write_reply(buf),
         LIST => op_list(fs, dev, buf),
         LIST2 => op_list2(fs, dev, buf),
         CLOSE => op_close(open, buf),

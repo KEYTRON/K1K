@@ -227,6 +227,187 @@ pub mod netproto {
     /// A non-blocking operation found nothing ready (empty UDP queue, or
     /// ACCEPT with [`ACCEPT_NONBLOCK`] and no pending connection).
     pub const STATUS_AGAIN: u64 = 4;
+    /// Interface snapshot at offset zero; reply value is the byte size.
+    pub const OP_INFO: u64 = 17;
+    /// Active sockets at offset zero; w1 is the maximum record count.
+    /// Reply value is the number of records written.
+    pub const OP_SOCKS: u64 = 18;
+    pub const SOCK_CLOSED: u8 = 0;
+    pub const SOCK_LISTEN: u8 = 1;
+    pub const SOCK_SYN_SENT: u8 = 2;
+    pub const SOCK_SYN_RECEIVED: u8 = 3;
+    pub const SOCK_ESTABLISHED: u8 = 4;
+    pub const SOCK_FIN_WAIT: u8 = 5;
+    pub const SOCK_RESET: u8 = 6;
+    pub const SOCK_BOUND: u8 = 7;
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct NetInfo {
+        pub ip: [u8; 4],
+        pub mask: [u8; 4],
+        pub gateway: [u8; 4],
+        pub dns: [u8; 4],
+        pub mac: [u8; 6],
+        pub rx_packets: u64,
+        pub tx_packets: u64,
+        pub rx_bytes: u64,
+        pub tx_bytes: u64,
+        pub tcp_active: u32,
+        pub udp_active: u32,
+        pub msix_enabled: u8,
+    }
+
+    impl NetInfo {
+        // Addresses, MAC, four LE u64 counters, two LE u32 counts, MSI-X flag.
+        pub const WIRE_SIZE: usize = 63;
+
+        pub fn encode(&self, buf: &mut [u8]) -> bool {
+            let Some(buf) = buf.get_mut(..Self::WIRE_SIZE) else {
+                return false;
+            };
+            buf[0..4].copy_from_slice(&self.ip);
+            buf[4..8].copy_from_slice(&self.mask);
+            buf[8..12].copy_from_slice(&self.gateway);
+            buf[12..16].copy_from_slice(&self.dns);
+            buf[16..22].copy_from_slice(&self.mac);
+            buf[22..30].copy_from_slice(&self.rx_packets.to_le_bytes());
+            buf[30..38].copy_from_slice(&self.tx_packets.to_le_bytes());
+            buf[38..46].copy_from_slice(&self.rx_bytes.to_le_bytes());
+            buf[46..54].copy_from_slice(&self.tx_bytes.to_le_bytes());
+            buf[54..58].copy_from_slice(&self.tcp_active.to_le_bytes());
+            buf[58..62].copy_from_slice(&self.udp_active.to_le_bytes());
+            buf[62] = self.msix_enabled;
+            true
+        }
+
+        pub fn decode(buf: &[u8]) -> Option<Self> {
+            let buf = buf.get(..Self::WIRE_SIZE)?;
+            Some(Self {
+                ip: buf[0..4].try_into().ok()?,
+                mask: buf[4..8].try_into().ok()?,
+                gateway: buf[8..12].try_into().ok()?,
+                dns: buf[12..16].try_into().ok()?,
+                mac: buf[16..22].try_into().ok()?,
+                rx_packets: u64::from_le_bytes(buf[22..30].try_into().ok()?),
+                tx_packets: u64::from_le_bytes(buf[30..38].try_into().ok()?),
+                rx_bytes: u64::from_le_bytes(buf[38..46].try_into().ok()?),
+                tx_bytes: u64::from_le_bytes(buf[46..54].try_into().ok()?),
+                tcp_active: u32::from_le_bytes(buf[54..58].try_into().ok()?),
+                udp_active: u32::from_le_bytes(buf[58..62].try_into().ok()?),
+                msix_enabled: buf[62],
+            })
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct SockEntry {
+        pub proto: u8,
+        pub state: u8,
+        pub local_port: u16,
+        pub remote_ip: [u8; 4],
+        pub remote_port: u16,
+    }
+
+    impl SockEntry {
+        pub const WIRE_SIZE: usize = 10;
+        pub fn encode(&self, buf: &mut [u8]) {
+            buf[0] = self.proto;
+            buf[1] = self.state;
+            buf[2..4].copy_from_slice(&self.local_port.to_le_bytes());
+            buf[4..8].copy_from_slice(&self.remote_ip);
+            buf[8..10].copy_from_slice(&self.remote_port.to_le_bytes());
+        }
+        pub fn decode(buf: &[u8]) -> Option<Self> {
+            let buf = buf.get(..Self::WIRE_SIZE)?;
+            Some(Self {
+                proto: buf[0],
+                state: buf[1],
+                local_port: u16::from_le_bytes(buf[2..4].try_into().ok()?),
+                remote_ip: buf[4..8].try_into().ok()?,
+                remote_port: u16::from_le_bytes(buf[8..10].try_into().ok()?),
+            })
+        }
+    }
+
+    use super::{Cap, ep_create, granted, mem_create, mem_map, recv, rights, send, send_cap};
+    const PAGES: usize = 8;
+    pub const BUF_SIZE: usize = PAGES * 4096;
+
+    pub struct NetClient {
+        net: Cap,
+        reply: Cap,
+        _buf_cap: Cap,
+        buf: *mut u8,
+    }
+
+    impl NetClient {
+        pub fn new() -> Option<NetClient> {
+            let net = granted("net")?;
+            let buf_cap = mem_create(PAGES).ok()?;
+            let buf = mem_map(buf_cap, true).ok()?;
+            let reply = ep_create().ok()?;
+            send_cap(
+                net,
+                buf_cap,
+                rights::MAP_READ | rights::MAP_WRITE,
+                REGISTER_BUF | (PAGES as u64) << 32,
+            )
+            .ok()?;
+            send_cap(net, reply, rights::SEND, SET_REPLY).ok()?;
+            Some(NetClient {
+                net,
+                reply,
+                _buf_cap: buf_cap,
+                buf,
+            })
+        }
+
+        pub fn ask(&mut self, op: u64, a: u64, b: u64) -> Option<[u64; 4]> {
+            self.ask_raw(op, a, b)
+        }
+
+        /// Send a request with a fully formed first word (some operations pack an
+        /// extra argument into its high half) and wait for the reply.
+        pub fn ask_raw(&mut self, w0: u64, w1: u64, w2: u64) -> Option<[u64; 4]> {
+            send(self.net, w0, w1, w2).ok()?;
+            let m = recv(self.reply).ok()?;
+            Some(m.words)
+        }
+
+        pub fn bytes(&self) -> &[u8] {
+            unsafe { core::slice::from_raw_parts(self.buf, BUF_SIZE) }
+        }
+
+        pub fn bytes_mut(&mut self) -> &mut [u8] {
+            unsafe { core::slice::from_raw_parts_mut(self.buf, BUF_SIZE) }
+        }
+
+        /// Read the interface snapshot from the registered buffer.
+        pub fn info(&mut self) -> core::result::Result<NetInfo, i64> {
+            let r = self.ask(OP_INFO, 0, 0).ok_or(-1)?;
+            if r[0] != STATUS_OK || r[1] != NetInfo::WIRE_SIZE as u64 {
+                return Err(-4);
+            }
+            NetInfo::decode(self.bytes()).ok_or(-4)
+        }
+
+        /// Copy at most `out.len()` active socket records.
+        pub fn socks(&mut self, out: &mut [SockEntry]) -> core::result::Result<usize, i64> {
+            let max = out.len().min(BUF_SIZE / SockEntry::WIRE_SIZE);
+            let r = self.ask(OP_SOCKS, max as u64, 0).ok_or(-1)?;
+            if r[0] != STATUS_OK || r[1] > max as u64 {
+                return Err(-4);
+            }
+            let count = r[1] as usize;
+            for (entry, src) in out[..count]
+                .iter_mut()
+                .zip(self.bytes().chunks_exact(SockEntry::WIRE_SIZE))
+            {
+                *entry = SockEntry::decode(src).ok_or(-4)?;
+            }
+            Ok(count)
+        }
+    }
 }
 
 /// Capability rights bits, as understood by the kernel.
@@ -381,6 +562,11 @@ pub fn kill_task(ctl: Cap, task_id: u32) -> Result<()> {
 /// and useless for a delay.
 pub fn uptime_ns() -> u64 {
     check(syscall(sys::TIME, 0, 0, 0, 0)).unwrap_or(0)
+}
+
+/// Milliseconds since boot.
+pub fn time_ms() -> u64 {
+    uptime_ns() / 1_000_000
 }
 
 /// UTC Unix timestamp in seconds, or zero if the kernel rejects the call.

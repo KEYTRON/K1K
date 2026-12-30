@@ -56,6 +56,9 @@ pub enum Pump {
 pub struct SocketInfo {
     pub owner: u64,
     pub state: State,
+    pub local_port: u16,
+    pub remote_ip: Ip,
+    pub remote_port: u16,
     pub listener: Option<usize>,
     pub accepted: bool,
 }
@@ -533,6 +536,9 @@ impl TcpPool {
         self.sockets.get(id)?.as_ref().map(|t| SocketInfo {
             owner: t.owner,
             state: t.state,
+            local_port: t.lport,
+            remote_ip: t.rip,
+            remote_port: t.rport,
             listener: t.listener,
             accepted: t.accepted,
         })

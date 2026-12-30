@@ -12,76 +12,23 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use k1k_rt::file::FileClient;
-use k1k_rt::{
-    Cap, clock_realtime, ep_create, granted, info, log, mem_create, mem_map, netproto, recv,
-    rights, send, send_cap, sleep_ms,
-};
+use k1k_rt::netproto::{self, BUF_SIZE as NET_BUF, NetClient, SockEntry};
+use k1k_rt::{clock_realtime, granted, info, log, sleep_ms, time_ms};
 
-const NET_PAGES: usize = 8;
-const NET_BUF: usize = NET_PAGES * 4096;
 const REQUEST_CAP: usize = 4096;
 const PORT: u16 = 8080;
 const UDP_PORT: u16 = 8081;
-
-struct NetLink {
-    net: Cap,
-    reply: Cap,
-    _buf_cap: Cap,
-    buf: *mut u8,
-}
-
-impl NetLink {
-    fn new() -> Option<NetLink> {
-        let net = granted("net")?;
-        let buf_cap = mem_create(NET_PAGES).ok()?;
-        let buf = mem_map(buf_cap, true).ok()?;
-        let reply = ep_create().ok()?;
-        send_cap(
-            net,
-            buf_cap,
-            rights::MAP_READ | rights::MAP_WRITE,
-            netproto::REGISTER_BUF | (NET_PAGES as u64) << 32,
-        )
-        .ok()?;
-        send_cap(net, reply, rights::SEND, netproto::SET_REPLY).ok()?;
-        Some(NetLink {
-            net,
-            reply,
-            _buf_cap: buf_cap,
-            buf,
-        })
-    }
-
-    fn ask(&self, op: u64, a: u64, b: u64) -> Option<[u64; 4]> {
-        self.ask_raw(op, a, b)
-    }
-
-    /// Send a request with a fully formed first word (some operations pack an
-    /// extra argument into its high half) and wait for the reply.
-    fn ask_raw(&self, w0: u64, w1: u64, w2: u64) -> Option<[u64; 4]> {
-        send(self.net, w0, w1, w2).ok()?;
-        let m = recv(self.reply).ok()?;
-        Some(m.words)
-    }
-
-    fn bytes(&self) -> &[u8] {
-        unsafe { core::slice::from_raw_parts(self.buf, NET_BUF) }
-    }
-
-    fn bytes_mut(&mut self) -> &mut [u8] {
-        unsafe { core::slice::from_raw_parts_mut(self.buf, NET_BUF) }
-    }
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Route {
     Status,
     K1fs,
+    Metrics,
     NotFound,
 }
 
 fn main() -> ! {
-    let Some(mut link) = NetLink::new() else {
+    let Some(mut link) = NetClient::new() else {
         log!("k1srv: cannot connect to net (need the net capability)");
         k1k_rt::exit(1);
     };
@@ -118,18 +65,19 @@ fn main() -> ! {
     // UDP datagrams non-blocking, then poll the TCP listener non-blocking.
     // While a TCP connection is being served, inbound datagrams wait in the
     // net service's bounded per-socket ring and are drained on the next pass.
+    let mut fs = None;
     loop {
         loop {
-            match udp_recvfrom(&link, udp_handle) {
+            match udp_recvfrom(&mut link, udp_handle) {
                 UdpPoll::Data(len, src_ip, src_port) => {
                     udp_respond(&mut link, udp_handle, len, src_ip, src_port)
                 }
                 UdpPoll::Empty | UdpPoll::Error => break,
             }
         }
-        match accept_nonblock(&link, listener) {
+        match accept_nonblock(&mut link, listener) {
             Some(sock) => {
-                serve_connection(&mut link, sock);
+                serve_connection(&mut link, sock, &mut fs);
                 let _ = link.ask(netproto::SOCK_CLOSE, sock, 0);
             }
             None => sleep_ms(1),
@@ -147,7 +95,7 @@ enum UdpPoll {
 }
 
 /// Poll the UDP socket once, non-blocking.
-fn udp_recvfrom(link: &NetLink, handle: u64) -> UdpPoll {
+fn udp_recvfrom(link: &mut NetClient, handle: u64) -> UdpPoll {
     let Some(r) = link.ask(netproto::UDP_RECVFROM, handle, 1) else {
         return UdpPoll::Error;
     };
@@ -164,7 +112,7 @@ fn udp_recvfrom(link: &NetLink, handle: u64) -> UdpPoll {
 }
 
 /// Send a datagram back to the given peer.
-fn udp_sendto(link: &mut NetLink, handle: u64, dst_ip: u32, dst_port: u16, data: &[u8]) -> bool {
+fn udp_sendto(link: &mut NetClient, handle: u64, dst_ip: u32, dst_port: u16, data: &[u8]) -> bool {
     let n = data.len().min(NET_BUF);
     link.bytes_mut()[..n].copy_from_slice(&data[..n]);
     // UDP_SENDTO packs (dst_port << 16) | len into the high half of word 0.
@@ -174,7 +122,7 @@ fn udp_sendto(link: &mut NetLink, handle: u64, dst_ip: u32, dst_port: u16, data:
 }
 
 /// Answer a received datagram: "PING" -> pong, "STATUS" -> a status line.
-fn udp_respond(link: &mut NetLink, handle: u64, len: usize, src_ip: u32, src_port: u16) {
+fn udp_respond(link: &mut NetClient, handle: u64, len: usize, src_ip: u32, src_port: u16) {
     let n = len.min(NET_BUF);
     let is_ping = link.bytes()[..n].starts_with(b"PING");
     let is_status = link.bytes()[..n].starts_with(b"STATUS");
@@ -193,21 +141,28 @@ fn udp_respond(link: &mut NetLink, handle: u64, len: usize, src_ip: u32, src_por
 
 /// Poll the TCP listener once, non-blocking; returns a new socket if a
 /// connection is pending.
-fn accept_nonblock(link: &NetLink, listener: u64) -> Option<u64> {
+fn accept_nonblock(link: &mut NetClient, listener: u64) -> Option<u64> {
     let r = link.ask(netproto::ACCEPT, listener, netproto::ACCEPT_NONBLOCK)?;
     (r[0] == netproto::STATUS_OK).then_some(r[1])
 }
 
-fn serve_connection(link: &mut NetLink, sock: u64) {
+fn serve_connection(link: &mut NetClient, sock: u64, fs: &mut Option<FileClient>) {
     let Some(used) = receive_request(link, sock) else {
         return;
     };
     let route = route(link.bytes().get(..used).unwrap_or(&[]));
     let (status, body) = match route {
         Route::Status => ("200 OK", status_body()),
-        Route::K1fs => match k1fs_body() {
+        Route::K1fs => match k1fs_client(fs).and_then(k1fs_body) {
             Some(body) => ("200 OK", body),
             None => ("404 Not Found", String::from("k1fs unavailable\n")),
+        },
+        Route::Metrics => match metrics_body(link, fs) {
+            Some(body) => ("200 OK", body),
+            None => (
+                "503 Service Unavailable",
+                String::from("telemetry unavailable\n"),
+            ),
         },
         Route::NotFound => ("404 Not Found", String::from("404 Not Found\n")),
     };
@@ -223,7 +178,7 @@ fn serve_connection(link: &mut NetLink, sock: u64) {
 
 /// Read until the first LF, retaining fragments in the registered buffer.
 /// A peer that closes after sending a complete first line is still served.
-fn receive_request(link: &NetLink, sock: u64) -> Option<usize> {
+fn receive_request(link: &mut NetClient, sock: u64) -> Option<usize> {
     let mut used = 0usize;
     while used < REQUEST_CAP {
         let want = REQUEST_CAP - used;
@@ -262,6 +217,7 @@ fn route(request: &[u8]) -> Route {
     match words.next() {
         Some("/") | Some("/status") => Route::Status,
         Some("/k1fs") => Route::K1fs,
+        Some("/metrics") => Route::Metrics,
         _ => Route::NotFound,
     }
 }
@@ -276,12 +232,17 @@ fn status_body() -> String {
     body
 }
 
-fn k1fs_body() -> Option<String> {
-    let ep = granted("k1fs")?;
-    let mut fs = FileClient::new(ep, 16).ok()?;
-    let entries = fs.list_utf8("/").ok();
-    fs.disconnect();
-    let entries = entries?;
+/// Keep the file connection across requests so repeated probes do not
+/// allocate a fresh shared buffer and reply endpoint each time.
+fn k1fs_client(fs: &mut Option<FileClient>) -> Option<&mut FileClient> {
+    if fs.is_none() {
+        *fs = Some(FileClient::new(granted("k1fs")?, 16).ok()?);
+    }
+    fs.as_mut()
+}
+
+fn k1fs_body(fs: &mut FileClient) -> Option<String> {
+    let entries = fs.list_utf8("/").ok()?;
     let mut body = String::from("K1OS/K1K status: ok\n");
     for entry in entries {
         body.push_str(&entry.name);
@@ -293,7 +254,38 @@ fn k1fs_body() -> Option<String> {
     Some(body)
 }
 
-fn send_all(link: &mut NetLink, sock: u64, mut data: &[u8]) -> bool {
+fn metrics_body(link: &mut NetClient, fs: &mut Option<FileClient>) -> Option<String> {
+    let net = link.info().ok()?;
+    // The net service has eight TCP and eight UDP slots. Allow ample room for
+    // future pool growth while keeping the request bounded by the shared buffer.
+    let mut sockets = [SockEntry::default(); 64];
+    let count = link.socks(&mut sockets).ok()?;
+    let ip = |a: [u8; 4]| format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]);
+    let mut body = format!(
+        "{{\"net_ip\":\"{}\",\"net_gateway\":\"{}\",\"net_rx_packets\":{},\"net_tx_packets\":{},\"net_rx_bytes\":{},\"net_tx_bytes\":{},\"net_tcp_active\":{},\"net_udp_active\":{},\"net_socket_count\":{},\"uptime_ms\":{}",
+        ip(net.ip),
+        ip(net.gateway),
+        net.rx_packets,
+        net.tx_packets,
+        net.rx_bytes,
+        net.tx_bytes,
+        net.tcp_active,
+        net.udp_active,
+        count,
+        time_ms()
+    );
+    if granted("k1fs").is_some() {
+        let stat = k1fs_client(fs)?.statfs().ok()?;
+        body.push_str(&format!(
+            ",\"k1fs_block_size\":{},\"k1fs_blocks_total\":{},\"k1fs_blocks_free\":{}",
+            stat.block_size, stat.total_blocks, stat.free_blocks
+        ));
+    }
+    body.push_str("}\n");
+    Some(body)
+}
+
+fn send_all(link: &mut NetClient, sock: u64, mut data: &[u8]) -> bool {
     while !data.is_empty() {
         let n = data.len().min(NET_BUF);
         link.bytes_mut()[..n].copy_from_slice(&data[..n]);

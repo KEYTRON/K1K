@@ -175,6 +175,20 @@ impl FileClient {
         }
     }
 
+    /// Report allocation geometry and current free blocks for the mounted volume.
+    pub fn statfs(&mut self) -> core::result::Result<StatFs, i64> {
+        let r = self
+            .request(OP_STATFS, &[0], StatFs::WIRE_SIZE)
+            .map_err(|e| e as i64)?;
+        if r[0] != OK {
+            return Err(r[0] as i64);
+        }
+        if r[1] != StatFs::WIRE_SIZE as u64 {
+            return Err(Error::Inval as i64);
+        }
+        StatFs::decode(unsafe { view(self.base, self.len) }).ok_or(Error::Inval as i64)
+    }
+
     pub fn stat(&self, path: &str) -> Result<Stat> {
         let off = self.put_path(path)?;
         let r = self.request(STAT, &[off, path.len() as u64, 0, 0], 0)?;

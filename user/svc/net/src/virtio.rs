@@ -105,6 +105,10 @@ impl Queue {
 
 pub struct Nic {
     pub mac: [u8; 6],
+    pub rx_packets: u64,
+    pub tx_packets: u64,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
     rx: Queue,
     tx: Queue,
 }
@@ -245,7 +249,15 @@ impl Nic {
         for (i, m) in mac.iter_mut().enumerate() {
             *m = unsafe { read_volatile(dcfg.add(i)) };
         }
-        Ok(Nic { mac, rx, tx })
+        Ok(Nic {
+            mac,
+            rx,
+            tx,
+            rx_packets: 0,
+            tx_packets: 0,
+            rx_bytes: 0,
+            tx_bytes: 0,
+        })
     }
 
     /// Send one Ethernet frame; waits for the device to take it.
@@ -263,6 +275,8 @@ impl Nic {
         self.tx.post(0);
         for _ in 0..1000 {
             if self.tx.pop().is_some() {
+                self.tx_packets += 1;
+                self.tx_bytes += frame.len() as u64;
                 return true;
             }
             sleep_ms(1);
@@ -278,6 +292,8 @@ impl Nic {
             core::ptr::copy_nonoverlapping(self.rx.buf(id).add(HDR), out.as_mut_ptr(), n);
         }
         self.rx.post(id);
+        self.rx_packets += 1;
+        self.rx_bytes += len.saturating_sub(HDR) as u64;
         Some(n)
     }
 }

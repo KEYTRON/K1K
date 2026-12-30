@@ -67,6 +67,16 @@ fn dispatch(
         OPEN => op_open(fs, dev, scratch, open, buf),
         READ => op_read(fs, dev, scratch, open, buf),
         STAT => op_stat(fs, dev, scratch, buf),
+        OP_STATFS => match fs.free_clusters(dev) {
+            Ok(free_blocks) => StatFs {
+                block_size: fs.cluster_bytes() as u32,
+                total_blocks: fs.total_clusters as u64,
+                free_blocks,
+                fs_kind: FS_KIND_FAT16,
+            }
+            .write_reply(buf),
+            Err(()) => (IO, 0, 0),
+        },
         LIST => op_list(fs, dev, scratch, buf),
         CLOSE => op_close(open, buf),
         CREATE_ROOT => op_create_root(fs, dev, buf),
