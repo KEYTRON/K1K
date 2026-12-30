@@ -475,6 +475,13 @@ fn run(
         "seq" => seq_cmd(term, rest),
         "sleep" => sleep_cmd(term, rest),
         "hostname" => hostname(term, env.as_slice()),
+        "find" => find(term, fs, k1fs, cwd, rest),
+        "cut" => cut(term, fs, k1fs, cwd, rest, stdin),
+        "tr" => tr_cmd(term, rest, stdin),
+        "sha256" => sha256_cmd(term, fs, k1fs, cwd, rest),
+        "which" => which(term, fs, k1fs, rest),
+        "true" => {}
+        "false" => {}
         "hexdump" => hexdump(term, fs, k1fs, cwd, rest),
         "env" => {
             for (key, value) in env.iter() {
@@ -565,6 +572,13 @@ fn help(term: &Term) {
     term.line("seq <n> | seq <a> <b>  print numbers (at most 200)");
     term.line("sleep <ms>           pause the shell (at most 10000 ms)");
     term.line("hostname             the HOSTNAME variable, or k1os");
+    term.line("find [path]          recursive walk, at most depth 8 and 256 entries");
+    term.line("cut -d <c> -f <n> [path]  print field n of each line (default -d ':')");
+    term.line("tr <set1> <set2>     translate bytes, with a-z / A-Z / 0-9 ranges");
+    term.line("sha256 <path>        SHA-256 of a file (up to 512 KiB)");
+    term.line("which <cmd>          built-in name, or the /SVC program behind it");
+    term.line("true                 do nothing and say nothing");
+    term.line("false                the same, for symmetry with scripts");
     term.line("hexdump <path> [n]   hex and ASCII dump (default 256 B, max 1024 B)");
     term.line("cmd1 | cmd2          pipe the output of cmd1 into cmd2");
     term.line("cmd > <path>         write the command's output to a file");
@@ -2021,4 +2035,528 @@ fn expand_vars(env: &[(String, String)], text: &str) -> String {
         }
     }
     out
+}
+
+/// Every name the shell answers itself.  `which` reports `builtin:` from this
+/// list, so a command that exists cannot be called "not found".
+const BUILTINS: &[&str] = &[
+    "help", "pwd", "cd", "ls", "cat", "write", "touch", "mkdir", "rm", "rmdir", "mv", "cp", "stat",
+    "date", "uname", "uptime", "mem", "ps", "free", "head", "wc", "grep", "tail", "sort", "uniq",
+    "tee", "seq", "sleep", "hostname", "find", "cut", "tr", "sha256", "which", "true", "false",
+    "hexdump", "env", "export", "warp", "df", "ifconfig", "ss", "resolve", "run", "runbg", "kill",
+    "ver", "clear", "echo",
+];
+
+/// Bounds for `find`: a deep or wide tree must not grow the ring-3 heap.
+const FIND_MAX_DEPTH: usize = 8;
+const FIND_MAX_ENTRIES: usize = 256;
+
+/// `find [path]`: every entry under `path` (default the working directory),
+/// one virtual path per line, with a trailing `/` marking a directory.  Each
+/// child is re-resolved as a virtual path, so one walk crosses from the FAT16
+/// root into `/k1fs` when the tree does.
+fn find(term: &Term, fs: Option<Cap>, k1fs: Option<Cap>, cwd: &str, rest: &str) {
+    let (name, extra) = split_word(rest);
+    if !extra.is_empty() {
+        term.line("usage: find [path]");
+        return;
+    }
+    let input = if name.is_empty() { cwd } else { name };
+    let Some(root) = path_or_report(term, "find", cwd, input) else {
+        return;
+    };
+    let stat = with_vol(term, fs, k1fs, root.volume, |c| c.stat(&root.native));
+    let Some(stat) = stat else {
+        return;
+    };
+    let is_dir = match stat {
+        Ok(st) => st.is_dir,
+        Err(e) => {
+            report_io(term, "find", &root.virtual_path, e);
+            return;
+        }
+    };
+    find_print(term, &root.virtual_path, is_dir);
+    if !is_dir {
+        return;
+    }
+    let mut printed = 1usize;
+    find_walk(term, fs, k1fs, &root, 0, &mut printed);
+}
+
+fn find_print(term: &Term, virtual_path: &str, is_dir: bool) {
+    if is_dir && virtual_path != "/" {
+        term.line(&format!("{}/", virtual_path));
+    } else {
+        term.line(virtual_path);
+    }
+}
+
+/// One directory of a `find` walk.  Returns `false` once the entry budget is
+/// spent, so every caller stops instead of repeating the notice.
+fn find_walk(
+    term: &Term,
+    fs: Option<Cap>,
+    k1fs: Option<Cap>,
+    dir: &Resolved,
+    depth: usize,
+    printed: &mut usize,
+) -> bool {
+    let listed = with_vol(term, fs, k1fs, dir.volume, |c| c.list_utf8(&dir.native));
+    let Some(listed) = listed else {
+        return true;
+    };
+    let mut children: Vec<(String, bool)> = match listed {
+        Ok(entries) => entries
+            .iter()
+            .map(|e| (join_virtual(&dir.virtual_path, &e.name), e.is_dir))
+            .collect(),
+        Err(status) => {
+            report_status(term, "find", &dir.virtual_path, status);
+            return true;
+        }
+    };
+    // `/k1fs` is the mount point of the second volume, not an entry of the
+    // first: `ls /` adds it by hand, and so does the walk.
+    if dir.virtual_path == "/" && k1fs.is_some() {
+        children.push((String::from("/k1fs"), true));
+    }
+    children.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    for (virtual_path, is_dir) in children {
+        if *printed >= FIND_MAX_ENTRIES {
+            term.line(&format!("find: stopped after {} entries", FIND_MAX_ENTRIES));
+            return false;
+        }
+        *printed += 1;
+        find_print(term, &virtual_path, is_dir);
+        if !is_dir || depth + 1 >= FIND_MAX_DEPTH {
+            continue;
+        }
+        let Ok(child) = resolve("/", &virtual_path) else {
+            continue;
+        };
+        if !find_walk(term, fs, k1fs, &child, depth + 1, printed) {
+            return false;
+        }
+    }
+    true
+}
+
+fn join_virtual(dir: &str, name: &str) -> String {
+    if dir == "/" {
+        format!("/{}", name)
+    } else {
+        format!("{}/{}", dir, name)
+    }
+}
+
+/// The delimiter `cut` splits on unless `-d` names another.
+const CUT_DEFAULT_DELIM: char = ':';
+
+/// `cut -d <char> -f <n> [path]`: field `n` (1-based) of every line of a pipe
+/// or of a file.  A line without the delimiter is printed unchanged, as POSIX
+/// `cut` does; a line with fewer than `n` fields prints nothing.
+fn cut(
+    term: &Term,
+    fs: Option<Cap>,
+    k1fs: Option<Cap>,
+    cwd: &str,
+    rest: &str,
+    stdin: Option<&str>,
+) {
+    let usage = "usage: cut [-d <char>] -f <n> [path]";
+    let mut delim = CUT_DEFAULT_DELIM;
+    let mut field: Option<usize> = None;
+    let mut args = rest;
+    while !args.is_empty() {
+        let (word, after) = split_word(args);
+        if let Some(attached) = word.strip_prefix("-d") {
+            let (spec, next) = option_value(attached, after);
+            match single_char(spec) {
+                Some(c) => delim = c,
+                None => {
+                    term.line(usage);
+                    return;
+                }
+            }
+            args = next;
+        } else if let Some(attached) = word.strip_prefix("-f") {
+            let (spec, next) = option_value(attached, after);
+            match spec.parse::<usize>() {
+                Ok(n) if n >= 1 => field = Some(n),
+                _ => {
+                    term.line(usage);
+                    return;
+                }
+            }
+            args = next;
+        } else {
+            break;
+        }
+    }
+    let (path_arg, extra) = split_word(args);
+    let Some(field) = field else {
+        term.line(usage);
+        return;
+    };
+    if !extra.is_empty() || (path_arg.is_empty() && stdin.is_none()) {
+        term.line(usage);
+        return;
+    }
+    let Some(text) = text_source(term, fs, k1fs, cwd, "cut", path_arg, stdin) else {
+        return;
+    };
+    for line in text.lines() {
+        if !line.contains(delim) {
+            term.line(line);
+            continue;
+        }
+        if let Some(value) = line.split(delim).nth(field - 1) {
+            term.line(value);
+        }
+    }
+}
+
+/// The value of `-d` / `-f`, written attached (`-f2`) or as the next word
+/// (`-f 2`).  Returns the value and what is left of the line.
+fn option_value<'a>(attached: &'a str, rest: &'a str) -> (&'a str, &'a str) {
+    if attached.is_empty() {
+        split_word(rest)
+    } else {
+        (attached, rest)
+    }
+}
+
+/// One delimiter character.  `\t` and `\n` are spelled out because a line the
+/// keyboard typed cannot carry either.
+fn single_char(spec: &str) -> Option<char> {
+    match spec {
+        "\\t" => Some('\t'),
+        "\\n" => Some('\n'),
+        _ => {
+            let mut chars = spec.chars();
+            let first = chars.next()?;
+            if chars.next().is_some() {
+                None
+            } else {
+                Some(first)
+            }
+        }
+    }
+}
+
+/// `tr <set1> <set2>`: every byte of the pipe feeding the command that appears
+/// in `<set1>` becomes the byte at the same place in `<set2>`.  A shorter
+/// `<set2>` repeats its last byte, as POSIX `tr` does.
+fn tr_cmd(term: &Term, rest: &str, stdin: Option<&str>) {
+    let (set1, rest) = split_word(rest);
+    let (set2, extra) = split_word(rest);
+    if set1.is_empty() || set2.is_empty() || !extra.is_empty() {
+        term.line("usage: tr <set1> <set2>");
+        return;
+    }
+    let Some(text) = stdin else {
+        term.line("tr: needs a pipe as its input");
+        return;
+    };
+    let from = expand_set(set1);
+    let to = expand_set(set2);
+    if from.is_empty() || to.is_empty() {
+        term.line("usage: tr <set1> <set2>");
+        return;
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(text.len());
+    for byte in text.bytes() {
+        match from.iter().position(|&b| b == byte) {
+            Some(i) => out.push(to[i.min(to.len() - 1)]),
+            None => out.push(byte),
+        }
+    }
+    let translated = String::from_utf8_lossy(&out);
+    term.put(translated.as_ref());
+    if !translated.ends_with('\n') {
+        term.put("\n");
+    }
+}
+
+/// `a-z` and `0-9` style ranges expanded to plain bytes, descending ones
+/// (`9-0`) included; anything else is itself.
+fn expand_set(spec: &str) -> Vec<u8> {
+    let bytes = spec.as_bytes();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 2 < bytes.len() && bytes[i + 1] == b'-' {
+            let (first, last) = (bytes[i], bytes[i + 2]);
+            let step: i16 = if first <= last { 1 } else { -1 };
+            let mut b = first as i16;
+            loop {
+                out.push(b as u8);
+                if b == last as i16 {
+                    break;
+                }
+                b += step;
+            }
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The most one `sha256` run hashes.  Reading in chunks keeps the heap flat,
+/// but an endless file is still not worth waiting for.
+const SHA256_LIMIT: usize = 512 * 1024;
+const SHA256_CHUNK: usize = 4 * 1024;
+
+/// Why `sha256` stopped short: an I/O error, a directory, or a file past
+/// [`SHA256_LIMIT`].
+enum HashError {
+    Io(Error),
+    IsDir,
+    TooLarge,
+}
+
+/// `sha256 <path>`: the FIPS 180-4 digest of a file in `sha256sum` format.
+fn sha256_cmd(term: &Term, fs: Option<Cap>, k1fs: Option<Cap>, cwd: &str, rest: &str) {
+    let Some(path) = required_path(term, "sha256", cwd, rest) else {
+        return;
+    };
+    let result = with_vol(term, fs, k1fs, path.volume, |c| {
+        digest_file(c, &path.native)
+    });
+    let Some(result) = result else {
+        return;
+    };
+    match result {
+        Ok(digest) => term.line(&format!("{}  {}", hex_digest(&digest), path.virtual_path)),
+        Err(HashError::IsDir) => {
+            term.line(&format!("sha256: {}: is a directory", path.virtual_path))
+        }
+        Err(HashError::TooLarge) => term.line(&format!(
+            "sha256: {}: larger than {} B",
+            path.virtual_path, SHA256_LIMIT
+        )),
+        Err(HashError::Io(e)) => report_io(term, "sha256", &path.virtual_path, e),
+    }
+}
+
+/// Hash a whole file, a chunk at a time, so `SHA256_LIMIT` bounds the work
+/// rather than the shell heap.
+fn digest_file(client: &FileClient, path: &str) -> Result<[u8; 32], HashError> {
+    let st = client.stat(path).map_err(HashError::Io)?;
+    if st.is_dir {
+        return Err(HashError::IsDir);
+    }
+    if st.size as usize > SHA256_LIMIT {
+        return Err(HashError::TooLarge);
+    }
+    let file = client.open(path).map_err(HashError::Io)?;
+    let mut hasher = Sha256::new();
+    let mut chunk = [0u8; SHA256_CHUNK];
+    let mut offset = 0u64;
+    let mut failure = None;
+    loop {
+        match client.read(file, offset, &mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&chunk[..n]);
+                offset = offset.saturating_add(n as u64);
+                // A file that grew after the stat is still bounded here.
+                if offset as usize > SHA256_LIMIT {
+                    failure = Some(HashError::TooLarge);
+                    break;
+                }
+            }
+            Err(e) => {
+                failure = Some(HashError::Io(e));
+                break;
+            }
+        }
+    }
+    let _ = client.close(file);
+    match failure {
+        Some(e) => Err(e),
+        None => Ok(hasher.finish()),
+    }
+}
+
+fn hex_digest(digest: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        out.push_str(&format!("{:02x}", byte));
+    }
+    out
+}
+
+/// The SHA-256 round constants of FIPS 180-4, section 4.2.2.
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+/// SHA-256 (FIPS 180-4) over a byte stream.  `no_std` and allocation-free: the
+/// digest costs the shell one 64-byte block at a time, never the whole file.
+struct Sha256 {
+    state: [u32; 8],
+    block: [u8; 64],
+    buffered: usize,
+    length: u64,
+}
+
+impl Sha256 {
+    fn new() -> Self {
+        Sha256 {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            block: [0u8; 64],
+            buffered: 0,
+            length: 0,
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.length = self.length.wrapping_add(data.len() as u64);
+        if self.buffered > 0 {
+            let want = (64 - self.buffered).min(data.len());
+            self.block[self.buffered..self.buffered + want].copy_from_slice(&data[..want]);
+            self.buffered += want;
+            data = &data[want..];
+            if self.buffered < 64 {
+                return;
+            }
+            let block = self.block;
+            self.compress(&block);
+            self.buffered = 0;
+        }
+        while data.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&data[..64]);
+            self.compress(&block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.block[..data.len()].copy_from_slice(data);
+            self.buffered = data.len();
+        }
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for (i, word) in w.iter_mut().take(16).enumerate() {
+            let j = i * 4;
+            *word = u32::from_be_bytes([block[j], block[j + 1], block[j + 2], block[j + 3]]);
+        }
+        for i in 16..64 {
+            let x = w[i - 15];
+            let y = w[i - 2];
+            let s0 = x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
+            let s1 = y.rotate_right(17) ^ y.rotate_right(19) ^ (y >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let mut a = self.state[0];
+        let mut b = self.state[1];
+        let mut c = self.state[2];
+        let mut d = self.state[3];
+        let mut e = self.state[4];
+        let mut f = self.state[5];
+        let mut g = self.state[6];
+        let mut h = self.state[7];
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ (!e & g);
+            let t1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        self.state[0] = self.state[0].wrapping_add(a);
+        self.state[1] = self.state[1].wrapping_add(b);
+        self.state[2] = self.state[2].wrapping_add(c);
+        self.state[3] = self.state[3].wrapping_add(d);
+        self.state[4] = self.state[4].wrapping_add(e);
+        self.state[5] = self.state[5].wrapping_add(f);
+        self.state[6] = self.state[6].wrapping_add(g);
+        self.state[7] = self.state[7].wrapping_add(h);
+    }
+
+    /// Pad with `0x80`, zeros and the 64-bit big-endian bit length, then read
+    /// the state out.  The length is taken before the padding is fed through
+    /// [`Sha256::update`], which counts the padding in its own total.
+    fn finish(mut self) -> [u8; 32] {
+        let bits = self.length.wrapping_mul(8);
+        let pad_len = if self.buffered < 56 {
+            56 - self.buffered
+        } else {
+            120 - self.buffered
+        };
+        let mut tail = [0u8; 72];
+        tail[0] = 0x80;
+        tail[pad_len..pad_len + 8].copy_from_slice(&bits.to_be_bytes());
+        self.update(&tail[..pad_len + 8]);
+        let mut out = [0u8; 32];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+}
+
+/// `which <cmd>`: where the name would come from — a built-in, the program in
+/// `/SVC`, or nowhere.
+fn which(term: &Term, fs: Option<Cap>, k1fs: Option<Cap>, rest: &str) {
+    let (name, extra) = split_word(rest);
+    if name.is_empty() || !extra.is_empty() {
+        term.line("usage: which <cmd>");
+        return;
+    }
+    if BUILTINS.contains(&name) {
+        term.line(&format!("builtin: {}", name));
+        return;
+    }
+    // A bare name means the same convenience path `run` tries: /SVC/<NAME>.ELF.
+    let candidate = if name.contains('/') {
+        String::from(name)
+    } else {
+        format!("/SVC/{}.ELF", name.to_uppercase())
+    };
+    let Ok(path) = resolve("/", &candidate) else {
+        term.line(&format!("{}: not found", name));
+        return;
+    };
+    let found = with_vol(term, fs, k1fs, path.volume, |c| {
+        match c.stat(&path.native) {
+            Ok(st) => !st.is_dir,
+            Err(_) => false,
+        }
+    });
+    match found {
+        Some(true) => term.line(&path.virtual_path),
+        _ => term.line(&format!("{}: not found", name)),
+    }
 }

@@ -157,12 +157,20 @@ if [ -n "$K1FS_DISK" ]; then
     expect_new 'k1fs/' "ls / did not show the virtual k1fs directory"
     echo "ok: ls / shows both volumes"
 
+    run_cmd "find / | grep k1fs"
+    expect_new '/k1fs/' "find / did not cross into the k1fs mount"
+    echo "ok: find crosses from / into /k1fs"
+
     run_cmd "cd /k1fs"
     run_cmd "pwd"
     expect_new '/k1fs' "cd /k1fs did not change the working directory"
     run_cmd "ls"
     expect_new 'README.k1fs' "ls in /k1fs did not list README.k1fs"
     echo "ok: cd, pwd, and ls use the K1FS namespace"
+
+    run_cmd "find /k1fs | grep README.k1fs"
+    expect_new '/k1fs/README.k1fs' "find /k1fs did not print the full K1FS path"
+    echo "ok: find walks the K1FS volume"
 
     run_cmd "mkdir /k1fs/srv"
     run_cmd "write /k1fs/srv/hello.conf port8080"
@@ -295,5 +303,40 @@ run_cmd "ss"
 expect_new 'LISTEN' "ss did not report listening TCP socket"
 expect_new ':8080' "ss did not report k1srv :8080"
 echo "ok: ss"
+
+# --- server utilities (shell v8) ---
+# `find` prints whole virtual paths, and the pipe proves it composes.
+run_cmd "find /SVC | grep SH.ELF"
+expect_new '/SVC/SH.ELF' "find /SVC did not print the full virtual path"
+echo "ok: find /SVC | grep SH.ELF"
+
+# `/` is already in type_line, so cut is tested without needing the keyboard
+# to produce `:` (shift-semicolon).
+run_cmd "echo a/b/c | cut -d / -f 2"
+expect_new_line 'b' "cut -d / -f 2 did not print the second field"
+echo "ok: cut -d / -f 2"
+
+run_cmd "echo hello | tr a-z A-Z"
+expect_new_line 'HELLO' "tr a-z A-Z did not translate the text"
+echo "ok: tr a-z A-Z"
+
+run_cmd "which df"
+expect_new_line 'builtin: df' "which df did not report a built-in"
+run_cmd "which nosuchcmd"
+expect_new_line 'nosuchcmd: not found' "which did not report a missing command"
+echo "ok: which"
+
+run_cmd "sha256 /README.TXT"
+SHA_LINE=$(new_log | tr -d '\r' | grep -E '^[0-9a-f]{64}  /README\.TXT$' | head -1)
+if [ -z "$SHA_LINE" ]; then
+    fail "sha256 /README.TXT did not print a 64-hex digest and the path"
+fi
+echo "ok: sha256 prints <64-hex>  <path>"
+
+run_cmd "true"
+expect_not_new 'not a built-in command' "true was not accepted as a built-in"
+run_cmd "false"
+expect_not_new 'not a built-in command' "false was not accepted as a built-in"
+echo "ok: true and false are silent no-ops"
 
 echo "shell-test: all passed"
