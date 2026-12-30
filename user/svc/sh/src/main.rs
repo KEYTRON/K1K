@@ -467,6 +467,13 @@ fn run(
             _ => wc(term, fs, k1fs, cwd, rest),
         },
         "grep" => grep(term, fs, k1fs, cwd, rest, stdin),
+        "tail" => tail(term, fs, k1fs, cwd, rest, stdin),
+        "sort" => sort_cmd(term, fs, k1fs, cwd, rest, stdin),
+        "uniq" => uniq_cmd(term, fs, k1fs, cwd, rest, stdin),
+        "tee" => tee(term, fs, k1fs, cwd, rest, stdin),
+        "seq" => seq_cmd(term, rest),
+        "sleep" => sleep_cmd(term, rest),
+        "hostname" => hostname(term, env.as_slice()),
         "hexdump" => hexdump(term, fs, k1fs, cwd, rest),
         "env" => {
             for (key, value) in env.iter() {
@@ -505,7 +512,7 @@ fn run(
             info().task_id
         )),
         "clear" => term.put("\x1b[2J\x1b[H"),
-        "echo" => term.line(rest),
+        "echo" => echo_cmd(term, env.as_slice(), rest),
         other => term.line(&format!("{}: not a built-in command (try 'help')", other)),
     }
 }
@@ -539,10 +546,18 @@ fn help(term: &Term) {
     term.line("kill <pid>           terminate a running program");
     term.line("ver                  version and task id");
     term.line("clear                clear the terminal");
-    term.line("echo <text>          print text");
+    term.line("echo <text>          print text, expanding $VAR from the shell env");
     term.line("env                  print the shell environment");
     term.line("export KEY=VAL       set or replace an environment variable");
-    term.line("grep <pat> [path]    lines containing <pat>, from a file or a pipe");
+    term.line("grep [-i] [-v] [-c] <pat> [path]  filter lines: case, invert, count");
+    term.line("tail [n] [path]      last n lines of a file or a pipe (default 10)");
+    term.line("tail -n <n> [path]   the same with an explicit -n");
+    term.line("sort [-r] [path]     sort lines, -r for reverse order");
+    term.line("uniq [-c] [path]     drop repeated lines, -c counts them");
+    term.line("tee [-a] <path>      copy a pipe to the console and to a file");
+    term.line("seq <n> | seq <a> <b>  print numbers (at most 200)");
+    term.line("sleep <ms>           pause the shell (at most 10000 ms)");
+    term.line("hostname             the HOSTNAME variable, or k1os");
     term.line("hexdump <path> [n]   hex and ASCII dump (default 256 B, max 1024 B)");
     term.line("cmd1 | cmd2          pipe the output of cmd1 into cmd2");
     term.line("cmd > <path>         write the command's output to a file");
@@ -1461,8 +1476,10 @@ fn export(term: &Term, env: &mut Vec<(String, String)>, rest: &str) {
     env.push((String::from(key), String::from(value)));
 }
 
-/// `grep <pattern> [path]`: the lines that contain `pattern` (a plain,
-/// case-sensitive substring), from a file or from the pipe feeding the command.
+/// `grep [-i] [-v] [-c] <pattern> [path]`: the lines that contain
+/// `pattern` (a plain substring), from a file or from the pipe feeding the
+/// command.  `-i` ignores case, `-v` keeps the lines that do not match and
+/// `-c` prints only how many lines matched.
 fn grep(
     term: &Term,
     fs: Option<Cap>,
@@ -1471,32 +1488,52 @@ fn grep(
     rest: &str,
     stdin: Option<&str>,
 ) {
-    let (pattern, path_arg) = split_word(rest);
-    if pattern.is_empty() {
-        term.line("usage: grep <pattern> [path]");
+    let mut ignore_case = false;
+    let mut invert = false;
+    let mut count_only = false;
+    let mut args = rest;
+    loop {
+        let (first, after) = split_word(args);
+        match first {
+            "-i" => ignore_case = true,
+            "-v" => invert = true,
+            "-c" => count_only = true,
+            _ => break,
+        }
+        args = after;
+        if args.is_empty() {
+            break;
+        }
+    }
+    let (pattern, path_arg) = split_word(args);
+    if pattern.is_empty() || (path_arg.is_empty() && stdin.is_none()) {
+        term.line("usage: grep [-i] [-v] [-c] <pattern> [path]");
         return;
     }
-    let text = if path_arg.is_empty() {
-        match stdin {
-            Some(text) => String::from(text),
-            None => {
-                term.line("usage: grep <pattern> [path]");
-                return;
+    let Some(text) = text_source(term, fs, k1fs, cwd, "grep", path_arg, stdin) else {
+        return;
+    };
+    let needle = if ignore_case {
+        pattern.to_lowercase()
+    } else {
+        String::from(pattern)
+    };
+    let mut matches = 0usize;
+    for line in text.lines() {
+        let hay = if ignore_case {
+            line.to_lowercase()
+        } else {
+            String::from(line)
+        };
+        if hay.contains(&needle) != invert {
+            matches += 1;
+            if !count_only {
+                term.line(line);
             }
         }
-    } else {
-        let Some(path) = path_or_report(term, "grep", cwd, path_arg) else {
-            return;
-        };
-        let Some(bytes) = read_text(term, fs, k1fs, "grep", &path) else {
-            return;
-        };
-        String::from_utf8_lossy(&bytes).into_owned()
-    };
-    for line in text.lines() {
-        if line.contains(pattern) {
-            term.line(line);
-        }
+    }
+    if count_only {
+        term.line(&format!("{}", matches));
     }
 }
 
@@ -1573,4 +1610,280 @@ fn wc_text(term: &Term, text: &str, label: &str) {
         + usize::from(!text.is_empty() && !text.ends_with('\n'));
     let words = text.split_whitespace().count();
     term.line(&format!("{} {} {} {}", lines, words, text.len(), label));
+}
+
+/// The most numbers `seq` prints, and the longest `sleep` in milliseconds.
+const SEQ_MAX: i64 = 200;
+const SLEEP_MAX_MS: u64 = 10_000;
+
+/// Text for a filter command: the pipe feeding it when no path is given, or
+/// the named file read up to `TEXT_LIMIT`.
+fn text_source(
+    term: &Term,
+    fs: Option<Cap>,
+    k1fs: Option<Cap>,
+    cwd: &str,
+    command: &str,
+    path_arg: &str,
+    stdin: Option<&str>,
+) -> Option<String> {
+    if path_arg.is_empty() {
+        return Some(String::from(stdin.unwrap_or("")));
+    }
+    let path = path_or_report(term, command, cwd, path_arg)?;
+    let bytes = read_text(term, fs, k1fs, command, &path)?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// `tail [n] [path]` / `tail -n <count> [path]`: the last `n` lines
+/// (default 10) of a file or of the pipe feeding the command.
+fn tail(
+    term: &Term,
+    fs: Option<Cap>,
+    k1fs: Option<Cap>,
+    cwd: &str,
+    rest: &str,
+    stdin: Option<&str>,
+) {
+    let (first, after) = split_word(rest);
+    let (n, args) = if first == "-n" {
+        let (count, after_count) = split_word(after);
+        match count.parse::<usize>() {
+            Ok(n) => (n, after_count),
+            Err(_) => {
+                term.line("usage: tail [-n <count>] [path]");
+                return;
+            }
+        }
+    } else if let Ok(n) = first.parse::<usize>() {
+        (n, after)
+    } else {
+        (10, rest)
+    };
+    let (path_arg, extra) = split_word(args);
+    if !extra.is_empty() || (path_arg.is_empty() && stdin.is_none()) {
+        term.line("usage: tail [-n <count>] [path]");
+        return;
+    }
+    let Some(text) = text_source(term, fs, k1fs, cwd, "tail", path_arg, stdin) else {
+        return;
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(n);
+    for line in &lines[start..] {
+        term.line(line);
+    }
+}
+
+/// `sort [-r] [path]`: the lines of a file or of the pipe feeding the
+/// command in ascending order, or descending with `-r`.
+fn sort_cmd(
+    term: &Term,
+    fs: Option<Cap>,
+    k1fs: Option<Cap>,
+    cwd: &str,
+    rest: &str,
+    stdin: Option<&str>,
+) {
+    let (first, after) = split_word(rest);
+    let (reverse, args) = if first == "-r" {
+        (true, after)
+    } else {
+        (false, rest)
+    };
+    let (path_arg, extra) = split_word(args);
+    if !extra.is_empty() || (path_arg.is_empty() && stdin.is_none()) {
+        term.line("usage: sort [-r] [path]");
+        return;
+    }
+    let Some(text) = text_source(term, fs, k1fs, cwd, "sort", path_arg, stdin) else {
+        return;
+    };
+    let mut lines: Vec<&str> = text.lines().collect();
+    lines.sort_unstable();
+    if reverse {
+        lines.reverse();
+    }
+    for line in lines {
+        term.line(line);
+    }
+}
+
+/// `uniq [-c] [path]`: the lines of a file or of the pipe feeding the
+/// command with runs of equal neighbours collapsed; `-c` prefixes each line
+/// with how many times it was repeated.
+fn uniq_cmd(
+    term: &Term,
+    fs: Option<Cap>,
+    k1fs: Option<Cap>,
+    cwd: &str,
+    rest: &str,
+    stdin: Option<&str>,
+) {
+    let (first, after) = split_word(rest);
+    let (counted, args) = if first == "-c" {
+        (true, after)
+    } else {
+        (false, rest)
+    };
+    let (path_arg, extra) = split_word(args);
+    if !extra.is_empty() || (path_arg.is_empty() && stdin.is_none()) {
+        term.line("usage: uniq [-c] [path]");
+        return;
+    }
+    let Some(text) = text_source(term, fs, k1fs, cwd, "uniq", path_arg, stdin) else {
+        return;
+    };
+    let mut previous: Option<&str> = None;
+    let mut repeats = 0usize;
+    for line in text.lines() {
+        match previous {
+            Some(p) if p == line => repeats += 1,
+            Some(p) => {
+                uniq_line(term, counted, repeats, p);
+                previous = Some(line);
+                repeats = 1;
+            }
+            None => {
+                previous = Some(line);
+                repeats = 1;
+            }
+        }
+    }
+    if let Some(p) = previous {
+        uniq_line(term, counted, repeats, p);
+    }
+}
+
+fn uniq_line(term: &Term, counted: bool, repeats: usize, line: &str) {
+    if counted {
+        term.line(&format!("{} {}", repeats, line));
+    } else {
+        term.line(line);
+    }
+}
+
+/// `tee [-a] <path>`: copy the pipe feeding the command to the console and
+/// to a file; `-a` appends instead of replacing.
+fn tee(
+    term: &Term,
+    fs: Option<Cap>,
+    k1fs: Option<Cap>,
+    cwd: &str,
+    rest: &str,
+    stdin: Option<&str>,
+) {
+    let (first, after) = split_word(rest);
+    let (append, args) = if first == "-a" {
+        (true, after)
+    } else {
+        (false, rest)
+    };
+    let (name, extra) = split_word(args);
+    if name.is_empty() || !extra.is_empty() {
+        term.line("usage: tee [-a] <path>");
+        return;
+    }
+    let Some(text) = stdin else {
+        term.line("tee: needs a pipe as its input");
+        return;
+    };
+    let Some(path) = path_or_report(term, "tee", cwd, name) else {
+        return;
+    };
+    term.put(text);
+    if !text.ends_with('\n') {
+        term.put("\n");
+    }
+    redirect(term, fs, k1fs, &path, append, text.as_bytes());
+}
+
+/// `seq <n>` (1..=n) or `seq <a> <b>` (a..=b), at most `SEQ_MAX` numbers.
+fn seq_cmd(term: &Term, rest: &str) {
+    let (first, after) = split_word(rest);
+    let (second, extra) = split_word(after);
+    if first.is_empty() || !extra.is_empty() {
+        term.line("usage: seq <n> | seq <a> <b>");
+        return;
+    }
+    let (from, to) = match (first.parse::<i64>(), second.parse::<i64>()) {
+        (Ok(to), _) if second.is_empty() => (1i64, to),
+        (Ok(from), Ok(to)) => (from, to),
+        _ => {
+            term.line("usage: seq <n> | seq <a> <b>");
+            return;
+        }
+    };
+    if to < from {
+        return;
+    }
+    let count = to.saturating_sub(from).saturating_add(1);
+    if count > SEQ_MAX {
+        term.line(&format!("seq: at most {} numbers", SEQ_MAX));
+        return;
+    }
+    let mut n = from;
+    while n <= to {
+        term.line(&format!("{}", n));
+        n += 1;
+    }
+}
+
+/// `sleep <ms>`: pause the shell, bounded so a command cannot stall it.
+fn sleep_cmd(term: &Term, rest: &str) {
+    let (arg, extra) = split_word(rest);
+    if arg.is_empty() || !extra.is_empty() {
+        term.line("usage: sleep <ms>");
+        return;
+    }
+    match arg.parse::<u64>() {
+        Ok(ms) if ms <= SLEEP_MAX_MS => k1k_rt::sleep_ms(ms),
+        Ok(_) => term.line(&format!("sleep: at most {} ms", SLEEP_MAX_MS)),
+        Err(_) => term.line("usage: sleep <ms>"),
+    }
+}
+
+/// `hostname`: the HOSTNAME variable, or `k1os` when it is not set.
+fn hostname(term: &Term, env: &[(String, String)]) {
+    let name = env
+        .iter()
+        .find(|(key, _)| key.as_str() == "HOSTNAME")
+        .map(|(_, value)| value.as_str())
+        .unwrap_or("k1os");
+    term.line(name);
+}
+
+/// `echo <text>`: print text, expanding `$VAR` from the shell environment.
+fn echo_cmd(term: &Term, env: &[(String, String)], rest: &str) {
+    term.line(&expand_vars(env, rest));
+}
+
+/// Replace every `$NAME` in `text` with the value of that shell variable;
+/// an unset variable expands to nothing.
+fn expand_vars(env: &[(String, String)], text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '$' {
+            out.push(c);
+            continue;
+        }
+        let mut name = String::new();
+        while let Some(&next) = chars.peek() {
+            if next == '_' || next.is_ascii_alphanumeric() {
+                name.push(next);
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        if name.is_empty() {
+            out.push('$');
+            continue;
+        }
+        if let Some((_, value)) = env.iter().find(|(key, _)| key.as_str() == name) {
+            out.push_str(value);
+        }
+    }
+    out
 }

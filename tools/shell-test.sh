@@ -68,6 +68,7 @@ type_line() {   # type_line <text>: letters, digits, space, / . -
             '|') key shift-backslash ;;
             '=') key equal ;;
             '_') key shift-minus ;;
+            '$') key shift-4 ;;
             [A-Z])
                 lower="$(printf '%s' "$c" | tr 'A-Z' 'a-z')"
                 key "shift-$lower"
@@ -239,5 +240,45 @@ run_cmd "hexdump /README.TXT 16"
 expect_new '00000000' "hexdump did not print an offset column"
 expect_new 'K1K' "hexdump did not show the ASCII column"
 echo "ok: hexdump"
+
+# --- text filters and small utilities (shell v7) ---
+run_cmd "seq 3"
+expect_new_line '1' "seq 3 did not print 1"
+expect_new_line '3' "seq 3 did not print 3"
+echo "ok: seq n"
+
+run_cmd "seq 2 4"
+expect_new_line '2' "seq 2 4 did not print 2"
+expect_new_line '4' "seq 2 4 did not print 4"
+echo "ok: seq a b"
+
+run_cmd "ls /SVC | sort -r"
+expect_new 'SH.ELF' "sort -r did not print the entries"
+echo "ok: sort -r"
+
+run_cmd "seq 5 | tail 2"
+expect_new_line '4' "tail 2 did not print the fourth line"
+expect_new_line '5' "tail 2 did not print the fifth line"
+echo "ok: tail n"
+
+run_cmd "seq 5 | tail -n 3"
+expect_new_line '3' "tail -n 3 did not print the third line"
+echo "ok: tail -n"
+
+run_cmd "hostname"
+expect_new_line 'k1os' "hostname did not print the default name"
+echo "ok: hostname"
+
+run_cmd "ls /SVC | grep -i sh.elf"
+expect_new 'SH.ELF' "grep -i did not match case-insensitively"
+echo "ok: grep -i"
+
+run_cmd "seq 3 | grep -c 2"
+expect_new_line '1' "grep -c did not count the matching lines"
+echo "ok: grep -c"
+
+run_cmd "echo \$K1K_ROLE"
+expect_new_line 'server' "echo \$VAR did not expand the exported variable"
+echo "ok: echo \$VAR"
 
 echo "shell-test: all passed"

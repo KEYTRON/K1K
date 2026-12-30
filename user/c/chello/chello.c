@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/wait.h>
+#include <dirent.h>
 #include <k1k.h>
 
 static int by_value(const void *a, const void *b) {
@@ -219,6 +220,31 @@ int main(int argc, char **argv) {
     } else {
         printf("chello: proc-api: FAILED (waitpid %d errno %d, kill %d errno %d)\n",
                waited, wait_err, killed, kill_err);
+        return 1;
+    }
+
+    /* The POSIX v3 layer: the working directory, access(), isatty(), the
+       sleep family and directory iteration. */
+    char cwdbuf[64];
+    int dir_ok = getcwd(cwdbuf, sizeof cwdbuf) != NULL && strcmp(cwdbuf, "/") == 0
+              && chdir("/SVC") == 0
+              && getcwd(cwdbuf, sizeof cwdbuf) != NULL && strcmp(cwdbuf, "/SVC") == 0
+              && access("/README.TXT", F_OK) == 0
+              && access("/NO_SUCH_FILE", F_OK) == -1
+              && isatty(1) == 1;
+    DIR *dp = opendir("/SVC");
+    int entries = 0;
+    if (dp) {
+        while (readdir(dp) != NULL) entries++;
+        dir_ok = dir_ok && closedir(dp) == 0 && entries >= 1;
+    } else {
+        dir_ok = 0;
+    }
+    dir_ok = dir_ok && chdir("/") == 0 && usleep(1000) == 0;
+    if (dir_ok) {
+        printf("chello: posix-dir-cwd: ok\n");
+    } else {
+        printf("chello: posix-dir-cwd: FAILED (entries %d)\n", entries);
         return 1;
     }
 
