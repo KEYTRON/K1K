@@ -86,6 +86,20 @@ long k1kc_sock_udp_sendto(int handle, uint32_t ip_be, uint16_t port, const void 
 long k1kc_sock_udp_recvfrom(int handle, void *buf, size_t len, uint32_t *out_ip_be, uint16_t *out_port);
 int k1kc_sock_udp_close(int handle);
 
+/* POSIX v3 support. k1kc_sleep_ms: sleep for that many milliseconds.
+   k1kc_list_dir: list one directory into buf as "<type>:<name>\n" lines
+   ("d" directory, "f" file); returns the bytes written, -1 without the
+   capability for that volume, -2 when the service cannot be reached, -3 when
+   there is no such directory.
+   k1k_fd_known: 1 when fd names an open descriptor (terminal, file or
+   socket), which is what poll() and isatty() validate against.
+   k1k_path_resolve: resolve path against the process working directory into
+   out (normalized, always absolute); 0, or -1 when it does not fit. */
+void k1kc_sleep_ms(uint64_t ms);
+long k1kc_list_dir(const char *path, size_t path_len, char *buf, size_t buf_cap);
+int k1k_fd_known(int fd);
+int k1k_path_resolve(const char *path, char *out, size_t cap);
+
 #ifdef __cplusplus
 }
 #endif

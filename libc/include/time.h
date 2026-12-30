@@ -15,4 +15,6 @@ struct timespec {
 clock_t clock(void);   /* milliseconds since boot */
 time_t time(time_t *tloc);   /* UTC Unix seconds */
 int clock_gettime(clockid_t clk, struct timespec *tp);
+/* Sleep for the requested time; *rem is zeroed on return (nothing is left). */
+int nanosleep(const struct timespec *req, struct timespec *rem);
 #endif

@@ -179,3 +179,19 @@ int fstat(int fd, struct stat *st) {
     }
     return stat(f->path, st);
 }
+
+/* Whether fd names an open descriptor: the terminal, a file from open() or a
+   socket. poll() and isatty() ask this instead of reaching into the table
+   above or the socket table in socket.c. */
+int k1k_fd_known(int fd) {
+    if (fd < 0) return 0;
+    if (fd < 3) return 1;
+    if (fd >= SOCK_FD_BASE) {
+#ifdef SOCK_MAX
+        return fd < SOCK_FD_BASE + SOCK_MAX;
+#else
+        return 1;
+#endif
+    }
+    return fd < MAX_FD && fds[fd].used;
+}

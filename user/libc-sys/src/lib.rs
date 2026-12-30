@@ -1060,3 +1060,61 @@ pub unsafe extern "C" fn k1kc_spawn_elf(
         Err(_) => -3,
     }
 }
+
+/// Sleep for ms milliseconds; the whole point of the POSIX sleep family.
+#[unsafe(no_mangle)]
+pub extern "C" fn k1kc_sleep_ms(ms: u64) {
+    k1k_rt::sleep_ms(ms);
+}
+
+/// List one directory into buf as type:name lines (d for a directory, f for a
+/// file), on whichever volume the path routes to. Returns the bytes written,
+/// -1 without the capability for that volume, -2 when the file service cannot
+/// be reached, -3 when there is no such directory. The listing uses LIST2
+/// (UTF-8 names) and stops when buf is full, so a caller sizes the buffer once
+/// and reads what fits.
+///
+/// # Safety
+/// path must be valid for path_len bytes and buf for buf_cap.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn k1kc_list_dir(
+    path: *const u8,
+    path_len: usize,
+    buf: *mut u8,
+    buf_cap: usize,
+) -> isize {
+    let Some(path) = fs_path(path, path_len) else {
+        return -3;
+    };
+    if buf.is_null() || buf_cap == 0 {
+        return -2;
+    }
+    let (cap, sub) = route(path);
+    let Some(ep) = granted(cap) else {
+        return -1;
+    };
+    let Ok(mut fs) = FileClient::new(Cap(ep.0), 16) else {
+        return -2;
+    };
+    let listed = fs.list_utf8(&sub);
+    fs.disconnect();
+    let entries = match listed {
+        Ok(entries) => entries,
+        Err(_) => return -3,
+    };
+    let out = unsafe { core::slice::from_raw_parts_mut(buf, buf_cap) };
+    let mut used = 0usize;
+    for entry in entries.iter() {
+        let name = entry.name.as_bytes();
+        let need = 2 + name.len() + 1;
+        if used + need > buf_cap {
+            break;
+        }
+        out[used] = if entry.is_dir { b'd' } else { b'f' };
+        out[used + 1] = b':';
+        out[used + 2..used + 2 + name.len()].copy_from_slice(name);
+        out[used + 2 + name.len()] = b'\n';
+        used += need;
+    }
+    used as isize
+}
