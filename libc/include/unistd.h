@@ -30,4 +30,10 @@ int access(const char *path, int mode);
 int isatty(int fd);
 unsigned int sleep(unsigned int seconds);
 int usleep(useconds_t usec);
+/* POSIX v4: option parsing. Reset by assigning optind = 1 (or 0). */
+extern char *optarg;
+extern int optind;
+extern int opterr;
+extern int optopt;
+int getopt(int argc, char *const argv[], const char *optstring);
 #endif

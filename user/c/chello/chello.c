@@ -17,6 +17,8 @@
 #include <signal.h>
 #include <sys/wait.h>
 #include <dirent.h>
+#include <strings.h>
+#include <libgen.h>
 #include <k1k.h>
 
 static int by_value(const void *a, const void *b) {
@@ -245,6 +247,69 @@ int main(int argc, char **argv) {
         printf("chello: posix-dir-cwd: ok\n");
     } else {
         printf("chello: posix-dir-cwd: FAILED (entries %d)\n", entries);
+        return 1;
+    }
+
+    /* The POSIX v4 layer: tokenising and case-insensitive comparison, the
+       bounded duplicate, sorting and searching, option parsing, calendar
+       time and the path helpers. */
+    int v4_ok = 1;
+    {
+        char tokbuf[] = "alpha,beta,,gamma";
+        char *save = NULL;
+        char *tok = strtok_r(tokbuf, ",", &save);
+        v4_ok = v4_ok && tok && strcmp(tok, "alpha") == 0;
+        tok = strtok_r(NULL, ",", &save);
+        v4_ok = v4_ok && tok && strcmp(tok, "beta") == 0;
+        tok = strtok_r(NULL, ",", &save);
+        v4_ok = v4_ok && tok && strcmp(tok, "gamma") == 0;
+        v4_ok = v4_ok && strtok_r(NULL, ",", &save) == NULL;
+        v4_ok = v4_ok && strcasecmp("K1OS", "k1os") == 0
+                      && strncasecmp("K1OS", "k1osXXX", 4) == 0
+                      && strcasecmp("abc", "abd") < 0;
+
+        char *dup = strdup("dup me");
+        char *ndup = strndup("truncate", 4);
+        v4_ok = v4_ok && dup && strcmp(dup, "dup me") == 0
+                      && ndup && strcmp(ndup, "trun") == 0;
+        free(dup);
+        free(ndup);
+
+        int sorted[] = { 9, 4, 7, 1, 8, 3 };
+        qsort(sorted, sizeof sorted / sizeof sorted[0], sizeof sorted[0], by_value);
+        int key = 7, absent = 5;
+        v4_ok = v4_ok && sorted[0] == 1 && sorted[5] == 9
+                      && bsearch(&key, sorted, 6, sizeof sorted[0], by_value) != NULL
+                      && bsearch(&absent, sorted, 6, sizeof sorted[0], by_value) == NULL;
+
+        char *opts[] = { "chello", "-ab", "-f", "val", "rest" };
+        optind = 1;
+        opterr = 0;
+        int o1 = getopt(5, opts, ":abf:");
+        int o2 = getopt(5, opts, ":abf:");
+        int o3 = getopt(5, opts, ":abf:");
+        int o4 = getopt(5, opts, ":abf:");
+        v4_ok = v4_ok && o1 == 'a' && o2 == 'b' && o3 == 'f' && optarg
+                      && strcmp(optarg, "val") == 0 && o4 == -1 && optind == 4;
+        optind = 1;
+        opterr = 1;
+
+        time_t epoch = 0;
+        struct tm tmv;
+        char when[32];
+        v4_ok = v4_ok && gmtime_r(&epoch, &tmv) == &tmv && tmv.tm_year == 70
+                      && tmv.tm_mon == 0 && tmv.tm_mday == 1 && tmv.tm_wday == 4;
+        size_t wn = strftime(when, sizeof when, "%F %T", &tmv);
+        v4_ok = v4_ok && wn == 19 && strcmp(when, "1970-01-01 00:00:00") == 0;
+
+        char pa[] = "/a/b/", pb[] = "/a/b/", pc[] = "foo";
+        v4_ok = v4_ok && strcmp(dirname(pa), "/a") == 0 && strcmp(basename(pb), "b") == 0
+                      && strcmp(dirname(pc), ".") == 0;
+    }
+    if (v4_ok) {
+        printf("chello: posix-v4: ok\n");
+    } else {
+        printf("chello: posix-v4: FAILED\n");
         return 1;
     }
 

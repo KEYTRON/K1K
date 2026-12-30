@@ -17,4 +17,8 @@ char *strchr(const char *s, int c);
 char *strrchr(const char *s, int c);
 char *strstr(const char *h, const char *n);
 char *strdup(const char *s);
+/* POSIX v4: tokenising and a bounded duplicate. */
+char *strtok(char *str, const char *delim);
+char *strtok_r(char *str, const char *delim, char **saveptr);
+char *strndup(const char *s, size_t n);
 #endif
