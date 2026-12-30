@@ -64,6 +64,7 @@ type_line() {   # type_line <text>: letters, digits, space, / . -
         c="${text%"${text#?}"}"; text="${text#?}"
         case "$c" in
             ' ') key spc ;; '/') key slash ;; '.') key dot ;; '-') key minus ;;
+            '>') key shift-dot ;;
             [A-Z])
                 lower="$(printf '%s' "$c" | tr 'A-Z' 'a-z')"
                 key "shift-$lower"
@@ -176,6 +177,23 @@ if [ -n "$K1FS_DISK" ]; then
     expect_new 'README.k1fs' "K1FS root disappeared during cleanup"
     expect_not_new 'srv' "rm/rmdir left /k1fs/srv behind"
     echo "ok: rm and rmdir on K1FS"
+
+    run_cmd "echo first-line > /k1fs/redir.txt"
+    run_cmd "cat /k1fs/redir.txt"
+    expect_new_line 'first-line' "echo > did not write the file"
+    run_cmd "echo second-line >> /k1fs/redir.txt"
+    run_cmd "cat /k1fs/redir.txt"
+    expect_new_line 'first-line' ">> did not keep the first line"
+    expect_new_line 'second-line' ">> did not append the second line"
+    run_cmd "rm /k1fs/redir.txt"
+    run_cmd "ls /k1fs"
+    expect_not_new 'redir.txt' "rm did not remove the redirection target"
+    echo "ok: > overwrites and >> appends on K1FS"
+
+    run_cmd "run /SVC/CHELLO.ELF k1k-arg1 k1k-arg2"
+    expect_new 'chello: argv[1]=k1k-arg1' "run did not pass arguments to argv"
+    expect_new 'exited with 0' "run /SVC/CHELLO.ELF with arguments did not exit with 0"
+    echo "ok: run passes arguments to the program"
 else
     echo "ok: K1FS checks skipped (set K1FS_DISK to enable them)"
 fi

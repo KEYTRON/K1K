@@ -19,6 +19,8 @@ uint64_t k1kc_uptime_ns(void);
 int k1kc_stat(const char *path, size_t path_len, uint64_t *out_size, int *out_is_dir);
 int64_t k1kc_time(void);
 uint32_t k1kc_task_id(void);
+/* This task's id, as getpid() reports it; always positive. */
+int k1kc_getpid(void);
 void *k1kc_alloc(size_t size);
 void k1kc_free(void *ptr, size_t size);
 int k1kc_load(const char *path, size_t path_len, unsigned char **out, size_t *out_len);

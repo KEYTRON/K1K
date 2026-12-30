@@ -21,7 +21,7 @@ static int by_value(const void *a, const void *b) {
     return (x > y) - (x < y);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     printf("chello: a C program in ring 3 (%s)\n", "libc/k1kc");
 
     int v[] = { 42, 7, 19, -3, 100, 0, 7 };
@@ -186,6 +186,20 @@ int main(void) {
     } else {
         printf("chello: mmap/large-malloc: FAILED (mmap %d, malloc %d)\n", map_ok, big_ok);
         return 1;
+    }
+
+    /* The process id comes from the runtime's task id. */
+    pid_t pid = getpid();
+    if (pid <= 0) {
+        printf("chello: getpid: FAILED (%d)\n", (int)pid);
+        return 1;
+    }
+    printf("chello: getpid: ok\n");
+
+    /* Arguments the spawner passed in the launch args (argv0=/args=). */
+    if (argc > 1) {
+        printf("chello: argv[1]=%s (argc=%d)\n", argv[1], argc);
+        for (int i = 0; i < argc; i++) printf("chello: argv[%d]=%s\n", i, argv[i]);
     }
 
     printf("chello: done\n");

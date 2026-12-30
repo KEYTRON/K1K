@@ -16,6 +16,7 @@ extern crate alloc;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 
 use k1k_rt::file::{FileClient, Utf8DirEntry};
 use k1k_rt::fsproto::{self, MAX_PATH};
@@ -40,16 +41,43 @@ const NET_PAGES: usize = 2;
 
 struct Term {
     console: Cap,
+    /// Where output goes while a redirected command runs: `Some` collects
+    /// the text in memory, `None` writes it straight to the console.
+    capture: RefCell<Option<String>>,
 }
 
 impl Term {
+    fn new(console: Cap) -> Self {
+        Term {
+            console,
+            capture: RefCell::new(None),
+        }
+    }
+
     fn put(&self, s: &str) {
-        let _ = k1k_rt::console_write(self.console, s.as_bytes());
+        let mut capture = self.capture.borrow_mut();
+        match capture.as_mut() {
+            Some(buffer) => buffer.push_str(s),
+            None => {
+                let _ = k1k_rt::console_write(self.console, s.as_bytes());
+            }
+        }
     }
 
     fn line(&self, s: &str) {
         self.put(s);
         self.put("\n");
+    }
+
+    /// From here on everything a command prints is collected instead of being
+    /// written to the console.
+    fn begin_capture(&self) {
+        *self.capture.borrow_mut() = Some(String::new());
+    }
+
+    /// The text collected since [`Term::begin_capture`], and back to the console.
+    fn end_capture(&self) -> String {
+        self.capture.borrow_mut().take().unwrap_or_default()
     }
 }
 
@@ -96,7 +124,7 @@ fn main() -> ! {
     let k1fs = granted("k1fs");
     let net = granted("net");
     let control = granted("control");
-    let term = Term { console };
+    let term = Term::new(console);
     log!("shell online (ring 3, task {})", info().task_id);
     term.line("");
     term.line("K1K shell. Type 'help'.");
@@ -112,7 +140,7 @@ fn main() -> ! {
         match msg.words[0] as u8 {
             b'\n' | b'\r' => {
                 term.put("\n");
-                run(&term, fs, k1fs, net, control, &mut cwd, line.trim());
+                dispatch(&term, fs, k1fs, net, control, &mut cwd, line.trim());
                 line.clear();
                 term.put(PROMPT);
             }
@@ -149,6 +177,95 @@ fn two_paths(rest: &str) -> Option<(&str, &str)> {
     } else {
         Some((first, second))
     }
+}
+
+/// Split a trailing `> <path>` (overwrite) or `>> <path>` (append) off a
+/// command line.  `None` when the line carries no redirection, so an ordinary
+/// command runs exactly as before.
+fn split_redirect(line: &str) -> Option<(&str, &str, bool)> {
+    let bytes = line.as_bytes();
+    let at = bytes.iter().rposition(|&b| b == b'>')?;
+    let append = bytes.get(at + 1) == Some(&b'>');
+    let target = line[at + 1 + usize::from(append)..].trim();
+    if target.is_empty() || target.contains('>') || target.contains(char::is_whitespace) {
+        return None;
+    }
+    let command = line[..at].trim_end();
+    if command.is_empty() {
+        return None;
+    }
+    Some((command, target, append))
+}
+
+/// Run one command line, honouring a trailing `> <path>` / `>> <path>`: the
+/// command's output is captured and written to that file instead of the console.
+fn dispatch(
+    term: &Term,
+    fs: Option<Cap>,
+    k1fs: Option<Cap>,
+    net: Option<Cap>,
+    control: Option<Cap>,
+    cwd: &mut String,
+    line: &str,
+) {
+    let Some((command, target, append)) = split_redirect(line) else {
+        run(term, fs, k1fs, net, control, cwd, line);
+        return;
+    };
+    // Resolved before the capture starts, so a bad path is reported on screen.
+    let Some(path) = path_or_report(term, "redirect", cwd, target) else {
+        return;
+    };
+    term.begin_capture();
+    run(term, fs, k1fs, net, control, cwd, command);
+    let captured = term.end_capture();
+    redirect(term, fs, k1fs, &path, append, captured.as_bytes());
+}
+
+/// Write what a redirected command printed into its target file: `>` replaces
+/// the file, `>>` appends to what is already there (and creates a missing one).
+fn redirect(
+    term: &Term,
+    fs: Option<Cap>,
+    k1fs: Option<Cap>,
+    path: &Resolved,
+    append: bool,
+    captured: &[u8],
+) {
+    let name = if append { ">>" } else { ">" };
+    let mut data: Vec<u8> = Vec::new();
+    if append {
+        let existing = with_vol(term, fs, k1fs, path.volume, |c| {
+            read_up_to(c, &path.native, COPY_LIMIT)
+        });
+        match existing {
+            Some(Ok(preview)) => {
+                if preview.truncated {
+                    term.line(&format!(
+                        "{}: {}: file too large to append to",
+                        name, path.virtual_path
+                    ));
+                    return;
+                }
+                data.extend_from_slice(&preview.bytes);
+            }
+            // A file that is not there yet is simply created by the append.
+            Some(Err(_)) => {}
+            None => return,
+        }
+    }
+    if data.len() + captured.len() > COPY_LIMIT {
+        term.line(&format!(
+            "{}: {}: output too large for one create request",
+            name, path.virtual_path
+        ));
+        return;
+    }
+    data.extend_from_slice(captured);
+    let result = with_vol(term, fs, k1fs, path.volume, |c| {
+        c.create(&path.native, &data, true)
+    });
+    mutation_result(term, name, &path.virtual_path, result);
 }
 
 fn run(
@@ -298,6 +415,8 @@ fn help(term: &Term) {
     term.line("ver                  version and task id");
     term.line("clear                clear the terminal");
     term.line("echo <text>          print text");
+    term.line("cmd > <path>         write the command's output to a file");
+    term.line("cmd >> <path>        append the command's output to a file");
 }
 
 /// `ps`: every task the kernel is willing to name.
@@ -684,8 +803,18 @@ fn run_cmd(
         grants.push(Grant::with(c, rights::MAP_WRITE));
     }
 
-    // Launch arguments: caps mapping, oneshot flag, and any extra user args.
-    let mut args = String::from("caps=");
+    // Launch arguments: argv0=/args= for the C library's argv, then the caps
+    // mapping and the oneshot flag the kernel reads.
+    let mut args = String::new();
+    args.push_str("argv0=");
+    args.push_str(&path.virtual_path);
+    args.push('\n');
+    if !extra_args.is_empty() {
+        args.push_str("args=");
+        args.push_str(extra_args);
+        args.push('\n');
+    }
+    args.push_str("caps=");
     for (i, (n, slot)) in cap_names.iter().enumerate() {
         if i > 0 {
             args.push(',');
@@ -695,10 +824,6 @@ fn run_cmd(
         args.push_str(&format!("{}", slot));
     }
     args.push_str("\noneshot=1");
-    if !extra_args.is_empty() {
-        args.push('\n');
-        args.push_str(extra_args);
-    }
 
     match k1k_rt::spawn_with(ctl, img_cap, size, &name, &grants, &args) {
         Ok(pid) => {

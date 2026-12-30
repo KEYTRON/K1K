@@ -26,15 +26,121 @@ use k1k_rt::{
 
 unsafe extern "C" {
     fn main(argc: c_int, argv: *const *const c_char) -> c_int;
+    fn setenv(name: *const c_char, value: *const c_char, overwrite: c_int) -> c_int;
+}
+
+/// Most entries `argv` can hold, `argv[0]` included.
+const MAX_ARGV: usize = 32;
+
+/// One `env=NAME=VALUE` line of the launch arguments, both halves ready to
+/// be handed to `setenv`.
+struct EnvSeed {
+    name: Vec<u8>,
+    value: Vec<u8>,
+}
+
+/// Close the token that starts at `start`: terminate it in `buf` and record
+/// where it began, unless `starts` already holds `max` entries.
+fn end_token(buf: &mut Vec<u8>, starts: &mut Vec<usize>, start: Option<usize>, max: usize) {
+    if let Some(start) = start {
+        buf.push(0);
+        if starts.len() < max {
+            starts.push(start);
+        }
+    }
+}
+
+/// Split `text` into whitespace-separated tokens, honouring `"..."` quoting,
+/// writing each one NUL-terminated into `buf` and its offset into `starts`.
+/// At most `max` tokens are recorded; any beyond that are dropped.
+fn tokenize(text: &str, buf: &mut Vec<u8>, starts: &mut Vec<usize>, max: usize) {
+    let mut quoted = false;
+    let mut start: Option<usize> = None;
+    for &b in text.as_bytes() {
+        match b {
+            b'"' => {
+                if start.is_none() {
+                    start = Some(buf.len());
+                }
+                quoted = !quoted;
+            }
+            b' ' | b'\t' | b'\r' | b'\n' if !quoted => {
+                end_token(buf, starts, start.take(), max);
+            }
+            _ => {
+                if start.is_none() {
+                    start = Some(buf.len());
+                }
+                buf.push(b);
+            }
+        }
+    }
+    end_token(buf, starts, start.take(), max);
 }
 
 /// Entry point of every C program: `_start` in `k1k-rt` jumps here.
+///
+/// The launch arguments the spawner attached (`k1k_rt::args()`) become the C
+/// environment and `argv`: `argv0=` (or `name=`) names `argv[0]`, `args=`
+/// carries the user arguments, and every `env=NAME=VALUE` line goes through
+/// `setenv` before `main` runs.  The lines the kernel cares about (`caps=`,
+/// `oneshot=1`, `k1fs=1`) are left alone.
 #[unsafe(no_mangle)]
 pub extern "C" fn k1k_main() -> ! {
-    static NAME: &[u8] = b"program\0";
-    let argv: [*const c_char; 2] = [NAME.as_ptr().cast(), core::ptr::null()];
-    let code = unsafe { main(1, argv.as_ptr()) };
+    let mut argv0: Option<&str> = None;
+    let mut user_args: Option<&str> = None;
+    let mut envs: Vec<EnvSeed> = Vec::new();
+    for line in k1k_rt::args().lines() {
+        let line = line.trim();
+        if let Some(value) = line.strip_prefix("argv0=") {
+            argv0 = Some(value.trim());
+        } else if let Some(value) = line.strip_prefix("name=") {
+            if argv0.is_none() {
+                argv0 = Some(value.trim());
+            }
+        } else if let Some(value) = line.strip_prefix("args=") {
+            user_args = Some(value);
+        } else if let Some(value) = line.strip_prefix("env=")
+            && let Some((name, value)) = value.split_once('=')
+        {
+            let mut name = name.trim().as_bytes().to_vec();
+            name.push(0);
+            let mut value = value.trim().as_bytes().to_vec();
+            value.push(0);
+            envs.push(EnvSeed { name, value });
+        }
+    }
+
+    // The C environment is in place before main sees it.
+    for env in &envs {
+        unsafe { setenv(env.name.as_ptr().cast(), env.value.as_ptr().cast(), 1) };
+    }
+
+    let mut buf: Vec<u8> = Vec::new();
+    let mut starts: Vec<usize> = Vec::new();
+    let name = argv0.filter(|s| !s.is_empty()).unwrap_or("program");
+    buf.extend_from_slice(name.as_bytes());
+    buf.push(0);
+    starts.push(0);
+    if let Some(args) = user_args {
+        tokenize(args, &mut buf, &mut starts, MAX_ARGV - 1);
+    }
+    // Pointers are taken only now that the buffer has stopped growing.
+    let base = buf.as_ptr();
+    let mut argv: Vec<*const c_char> = starts
+        .iter()
+        .map(|&start| unsafe { base.add(start) }.cast())
+        .collect();
+    argv.push(core::ptr::null());
+    let argc = (argv.len() - 1) as c_int;
+    let code = unsafe { main(argc, argv.as_ptr()) };
     k1k_rt::exit(code as i64)
+}
+
+/// The id of this task, as `getpid` reports it.
+#[unsafe(no_mangle)]
+pub extern "C" fn k1kc_getpid() -> c_int {
+    info().task_id as c_int
 }
 
 /// Terminate the program with `code`.

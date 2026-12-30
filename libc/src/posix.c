@@ -155,6 +155,10 @@ int close(int fd) {
     return rc;
 }
 
+pid_t getpid(void) {
+    return (pid_t)k1kc_getpid();
+}
+
 int stat(const char *path, struct stat *st) {
     if (!path || !st) { errno = EINVAL; return -1; }
     uint64_t size = 0;
