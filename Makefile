@@ -179,6 +179,8 @@ test-libc:
 	$(BUILD)/libc/proc-test
 	cc -O1 -Wall -Wextra -idirafter libc/include -o $(BUILD)/libc/posix-v3-test libc/tests/posix-v3-test.c
 	$(BUILD)/libc/posix-v3-test
+	cc -O1 -Wall -Wextra -idirafter libc/include -o $(BUILD)/libc/posix-v4-test libc/tests/posix-v4-test.c
+	$(BUILD)/libc/posix-v4-test
 
 # FAT disk image: /SVC holds the service images and the manifest that says
 # which of them to start, with what capabilities. WARP stages /SVC: each service is
@@ -328,6 +330,7 @@ test: test-iso $(DISK) $(K1FS_DISK) test-fat test-k1fs
 		&& grep -q 'chello: getpid: ok' $(BUILD)/serial.log \
 		&& grep -q 'chello: proc-api: ok' $(BUILD)/serial.log \
 		&& grep -q 'chello: posix-dir-cwd: ok' $(BUILD)/serial.log \
+		&& grep -q 'chello: posix-v4: ok' $(BUILD)/serial.log \
 		&& grep -q 'chello: done' $(BUILD)/serial.log \
 		&& grep -q "started 'hello' from /SVC/HELLO.ELF" $(BUILD)/serial.log \
 		&& grep -q "started 'flaky' from /SVC/FLAKY.EOF" $(BUILD)/serial.log \

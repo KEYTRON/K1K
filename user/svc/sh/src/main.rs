@@ -491,6 +491,7 @@ fn run(
         "export" => export(term, env, rest),
         "warp" => warp(term, k1fs, rest),
         "df" => df_cmd(term, fs, k1fs),
+        "dmesg" => dmesg_cmd(term, rest),
         "ifconfig" => ifconfig_cmd(term, net),
         "ss" => ss_cmd(term, net),
         "resolve" => resolve_cmd(term, net, rest),
@@ -552,6 +553,7 @@ fn help(term: &Term) {
     term.line("wc <path>            lines, words and bytes of a file");
     term.line("warp [list|status]   WARP packages on the K1FS volume");
     term.line("df                   filesystem block usage for / and /k1fs");
+    term.line("dmesg [n]            print the kernel log ring buffer (last n lines)");
     term.line("ifconfig             network interface address, MAC and RX/TX counters");
     term.line("ss                   active TCP and UDP sockets");
     term.line("resolve <host>       resolve a hostname through net");
@@ -921,6 +923,35 @@ fn ss_cmd(term: &Term, net: Option<Cap>) {
             }
         }
         Err(_) => term.line("ss: net SOCKS failed"),
+    }
+}
+
+fn dmesg_cmd(term: &Term, rest: &str) {
+    let limit = if rest.is_empty() {
+        None
+    } else {
+        match rest.trim().parse::<usize>() {
+            Ok(n) => Some(n),
+            Err(_) => {
+                term.line("usage: dmesg [n]");
+                return;
+            }
+        }
+    };
+    let mut buf = alloc::vec![0u8; 4096];
+    match k1k_rt::dmesg(&mut buf) {
+        Ok(n) => {
+            let text = String::from_utf8_lossy(&buf[..n]);
+            let lines: Vec<&str> = text.lines().collect();
+            let start = match limit {
+                Some(k) => lines.len().saturating_sub(k),
+                None => 0,
+            };
+            for line in &lines[start..] {
+                term.line(line.trim_end_matches('\r'));
+            }
+        }
+        Err(_) => term.line("dmesg: syscall failed"),
     }
 }
 
@@ -2043,8 +2074,8 @@ const BUILTINS: &[&str] = &[
     "help", "pwd", "cd", "ls", "cat", "write", "touch", "mkdir", "rm", "rmdir", "mv", "cp", "stat",
     "date", "uname", "uptime", "mem", "ps", "free", "head", "wc", "grep", "tail", "sort", "uniq",
     "tee", "seq", "sleep", "hostname", "find", "cut", "tr", "sha256", "which", "true", "false",
-    "hexdump", "env", "export", "warp", "df", "ifconfig", "ss", "resolve", "run", "runbg", "kill",
-    "ver", "clear", "echo",
+    "hexdump", "env", "export", "warp", "df", "dmesg", "ifconfig", "ss", "resolve", "run", "runbg",
+    "kill", "ver", "clear", "echo",
 ];
 
 /// Bounds for `find`: a deep or wide tree must not grow the ring-3 heap.

@@ -330,7 +330,9 @@ pub mod netproto {
         }
     }
 
-    use super::{Cap, ep_create, granted, mem_create, mem_map, recv, rights, send, send_cap};
+    use super::{
+        Cap, cap_drop, ep_create, granted, mem_create, mem_map, recv, rights, send, send_cap,
+    };
     const PAGES: usize = 8;
     pub const BUF_SIZE: usize = PAGES * 4096;
 
@@ -345,16 +347,33 @@ pub mod netproto {
         pub fn new() -> Option<NetClient> {
             let net = granted("net")?;
             let buf_cap = mem_create(PAGES).ok()?;
-            let buf = mem_map(buf_cap, true).ok()?;
-            let reply = ep_create().ok()?;
-            send_cap(
+            let buf = match mem_map(buf_cap, true) {
+                Ok(b) => b,
+                Err(_) => {
+                    let _ = cap_drop(buf_cap);
+                    return None;
+                }
+            };
+            let reply = match ep_create() {
+                Ok(r) => r,
+                Err(_) => {
+                    let _ = cap_drop(buf_cap);
+                    return None;
+                }
+            };
+            if send_cap(
                 net,
                 buf_cap,
                 rights::MAP_READ | rights::MAP_WRITE,
                 REGISTER_BUF | (PAGES as u64) << 32,
             )
-            .ok()?;
-            send_cap(net, reply, rights::SEND, SET_REPLY).ok()?;
+            .is_err()
+                || send_cap(net, reply, rights::SEND, SET_REPLY).is_err()
+            {
+                let _ = cap_drop(reply);
+                let _ = cap_drop(buf_cap);
+                return None;
+            }
             Some(NetClient {
                 net,
                 reply,
@@ -407,6 +426,13 @@ pub mod netproto {
                 *entry = SockEntry::decode(src).ok_or(-4)?;
             }
             Ok(count)
+        }
+    }
+
+    impl Drop for NetClient {
+        fn drop(&mut self) {
+            let _ = cap_drop(self.reply);
+            let _ = cap_drop(self._buf_cap);
         }
     }
 }

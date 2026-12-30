@@ -119,36 +119,6 @@ long strtol(const char *s, char **end, int base) {
 int atoi(const char *s) { return (int)strtol(s, NULL, 10); }
 long atol(const char *s) { return strtol(s, NULL, 10); }
 
-/* Shell sort: no recursion, no allocation, good enough for what a service sorts. */
-void qsort(void *base, size_t n, size_t size, int (*cmp)(const void *, const void *)) {
-    unsigned char *a = base;
-    unsigned char tmp[64];
-    if (size > sizeof tmp || n < 2) {
-        if (size > sizeof tmp) abort();
-        return;
-    }
-    for (size_t gap = n / 2; gap > 0; gap /= 2)
-        for (size_t i = gap; i < n; i++) {
-            memcpy(tmp, a + i * size, size);
-            size_t j = i;
-            for (; j >= gap && cmp(a + (j - gap) * size, tmp) > 0; j -= gap)
-                memcpy(a + j * size, a + (j - gap) * size, size);
-            memcpy(a + j * size, tmp, size);
-        }
-}
-void *bsearch(const void *key, const void *base, size_t n, size_t size,
-              int (*cmp)(const void *, const void *)) {
-    const unsigned char *a = base;
-    size_t lo = 0, hi = n;
-    while (lo < hi) {
-        size_t mid = lo + (hi - lo) / 2;
-        int c = cmp(key, a + mid * size);
-        if (c == 0) return (void *)(a + mid * size);
-        if (c < 0) hi = mid; else lo = mid + 1;
-    }
-    return NULL;
-}
-
 static unsigned long rng = 1;
 void srand(unsigned seed) { rng = seed; }
 int rand(void) { rng = rng * 6364136223846793005UL + 1442695040888963407UL; return (int)((rng >> 33) & RAND_MAX); }

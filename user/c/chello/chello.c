@@ -288,9 +288,10 @@ int main(int argc, char **argv) {
         int o1 = getopt(5, opts, ":abf:");
         int o2 = getopt(5, opts, ":abf:");
         int o3 = getopt(5, opts, ":abf:");
+        char *farg = optarg;
         int o4 = getopt(5, opts, ":abf:");
-        v4_ok = v4_ok && o1 == 'a' && o2 == 'b' && o3 == 'f' && optarg
-                      && strcmp(optarg, "val") == 0 && o4 == -1 && optind == 4;
+        v4_ok = v4_ok && o1 == 'a' && o2 == 'b' && o3 == 'f' && farg
+                      && strcmp(farg, "val") == 0 && o4 == -1 && optind == 4;
         optind = 1;
         opterr = 1;
 

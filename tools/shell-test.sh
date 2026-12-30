@@ -339,4 +339,8 @@ run_cmd "false"
 expect_not_new 'not a built-in command' "false was not accepted as a built-in"
 echo "ok: true and false are silent no-ops"
 
+run_cmd "dmesg 5"
+expect_new ']' "dmesg did not print kernel log entries"
+echo "ok: dmesg"
+
 echo "shell-test: all passed"

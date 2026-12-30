@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 
 use crate::fsproto::*;
 use crate::{
-    Cap, Error, Result, ep_create, log, mem_create, mem_map, recv, rights, send, send_cap,
+    Cap, Error, Result, cap_drop, ep_create, log, mem_create, mem_map, recv, rights, send, send_cap,
 };
 
 /// Pages of shared memory a client registers by default: room for a path, a
@@ -53,6 +53,7 @@ pub struct FileClient {
     buf: Cap,
     base: *mut u8,
     len: usize,
+    disconnected: bool,
 }
 
 impl FileClient {
@@ -65,22 +66,43 @@ impl FileClient {
         let pages = pages.clamp(2, 64);
         // Name every step: "Perm" on its own tells a service author nothing.
         let buf = mem_create(pages).map_err(|e| step("create the shared buffer", e))?;
-        let base = mem_map(buf, true).map_err(|e| step("map the shared buffer", e))?;
-        let reply = ep_create().map_err(|e| step("create a reply endpoint", e))?;
-        send_cap(listen, reply, rights::SEND, CONNECT).map_err(|e| step("connect", e))?;
-        send_cap(
+        let base = match mem_map(buf, true) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = cap_drop(buf);
+                return Err(step("map the shared buffer", e));
+            }
+        };
+        let reply = match ep_create() {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = cap_drop(buf);
+                return Err(step("create a reply endpoint", e));
+            }
+        };
+        if let Err(e) = send_cap(listen, reply, rights::SEND, CONNECT) {
+            let _ = cap_drop(reply);
+            let _ = cap_drop(buf);
+            return Err(step("connect", e));
+        }
+        if let Err(e) = send_cap(
             listen,
             buf,
             rights::MAP_READ | rights::MAP_WRITE,
             REGISTER_BUF | (pages as u64) << 32,
-        )
-        .map_err(|e| step("register the shared buffer", e))?;
+        ) {
+            let _ = send(listen, BYE, 0, 0);
+            let _ = cap_drop(reply);
+            let _ = cap_drop(buf);
+            return Err(step("register the shared buffer", e));
+        }
         Ok(FileClient {
             listen,
             reply,
             buf,
             base,
             len: pages * 4096,
+            disconnected: false,
         })
     }
 
@@ -433,12 +455,26 @@ impl FileClient {
         Ok(n)
     }
 
-    /// Tell the server this client is going away.
+    /// Tell the server this client is going away and release our local
+    /// reply/buffer capability slots so repeated connections do not exhaust
+    /// the caller's 256-slot CSpace.
     pub fn disconnect(&mut self) {
+        if self.disconnected {
+            return;
+        }
+        self.disconnected = true;
         let _ = send(self.listen, BYE, 0, 0);
+        let _ = cap_drop(self.reply);
+        let _ = cap_drop(self.buf);
     }
 
     pub fn buffer_cap(&self) -> Cap {
         self.buf
+    }
+}
+
+impl Drop for FileClient {
+    fn drop(&mut self) {
+        self.disconnect();
     }
 }

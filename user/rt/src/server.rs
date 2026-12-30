@@ -11,7 +11,7 @@
 //! right instead of rolling its own.
 
 use crate::fsproto::*;
-use crate::{Cap, Error, Result, mem_map, recv, send};
+use crate::{Cap, Error, Result, cap_drop, mem_map, recv, send};
 
 /// What the server knows about one connected client.
 pub struct Client {
@@ -40,6 +40,19 @@ impl Client {
     /// Whether the client has told us where to send its replies.
     pub fn has_reply(&self) -> bool {
         self.reply.is_some()
+    }
+
+    /// Release any capability slots held for this client so the server's
+    /// 256-slot CSpace does not leak across client reconnects or exits.
+    fn release_caps(&mut self) {
+        if let Some(cap) = self.reply.take() {
+            let _ = cap_drop(cap);
+        }
+        if let Some(cap) = self.buf.take() {
+            let _ = cap_drop(cap);
+        }
+        self.map = None;
+        self.map_len = 0;
     }
 }
 
@@ -102,18 +115,41 @@ impl Server {
             .position(|c| c.as_ref().is_some_and(|c| c.task == task))
     }
 
+    /// Reclaim client slots belonging to tasks that have already exited without
+    /// sending `BYE`, releasing their reply and shared-buffer capabilities.
+    fn reap_dead_clients(&mut self) {
+        let live = crate::task_list();
+        if live.is_empty() {
+            return;
+        }
+        for slot in &mut self.clients {
+            if let Some(c) = slot {
+                if !live.iter().any(|t| t.id == c.task) {
+                    c.release_caps();
+                    *slot = None;
+                }
+            }
+        }
+    }
+
+    fn alloc_slot(&mut self, task: u32) -> bool {
+        for _ in 0..MAX_CLIENTS {
+            self.cursor = (self.cursor + 1) % MAX_CLIENTS;
+            if self.clients[self.cursor].is_none() {
+                self.clients[self.cursor] = Some(Client::new(task));
+                return true;
+            }
+        }
+        false
+    }
+
     /// The client's slot, created on first contact. The two handshakes —
     /// `CONNECT` and `REGISTER_BUF` — are independent, so either may arrive
     /// first and a client may even re-send one to change it.
     fn slot_of_or_new(&mut self, task: u32) -> Option<&mut Client> {
-        if self.slot_of(task).is_none() {
-            for _ in 0..MAX_CLIENTS {
-                self.cursor = (self.cursor + 1) % MAX_CLIENTS;
-                if self.clients[self.cursor].is_none() {
-                    self.clients[self.cursor] = Some(Client::new(task));
-                    break;
-                }
-            }
+        if self.slot_of(task).is_none() && !self.alloc_slot(task) {
+            self.reap_dead_clients();
+            let _ = self.alloc_slot(task);
         }
         let i = self.slot_of(task)?;
         self.clients[i].as_mut()
@@ -168,27 +204,38 @@ impl Server {
     pub fn connect(&mut self, task: u32, reply: Cap) -> bool {
         match self.slot_of_or_new(task) {
             Some(c) => {
-                c.reply = Some(reply);
+                if let Some(old) = c.reply.replace(reply) {
+                    let _ = cap_drop(old);
+                }
                 true
             }
-            None => false,
+            None => {
+                let _ = cap_drop(reply);
+                false
+            }
         }
     }
 
     /// Map a client's shared buffer, replacing any previous one.
     pub fn register(&mut self, task: u32, buf: Cap, pages: usize) -> bool {
         let Some(c) = self.slot_of_or_new(task) else {
+            let _ = cap_drop(buf);
             return false;
         };
         let pages = pages.clamp(1, 4096);
         match mem_map(buf, true) {
             Ok(p) => {
-                c.buf = Some(buf);
+                if let Some(old) = c.buf.replace(buf) {
+                    let _ = cap_drop(old);
+                }
                 c.map = Some(p);
                 c.map_len = pages * 4096;
             }
             Err(_) => {
-                c.buf = None;
+                let _ = cap_drop(buf);
+                if let Some(old) = c.buf.take() {
+                    let _ = cap_drop(old);
+                }
                 c.map = None;
                 c.map_len = 0;
             }
@@ -198,7 +245,9 @@ impl Server {
 
     pub fn drop_client(&mut self, task: u32) {
         if let Some(i) = self.slot_of(task) {
-            self.clients[i] = None;
+            if let Some(mut c) = self.clients[i].take() {
+                c.release_caps();
+            }
         }
     }
 

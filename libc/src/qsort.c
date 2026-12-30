@@ -2,21 +2,9 @@
  *
  * qsort() is an iterative heapsort: O(n log n) in the worst case, no
  * recursion and no allocation, so it is safe on a small ring 3 stack. It
- * handles any element size (stdlib.c's shell sort aborts above 64 bytes).
- *
- * The definitions are weak so this file can be added to libk1kc.a next to
- * the older shell sort in stdlib.c without a duplicate-symbol error; the
- * Tech Lead deletes those two functions at merge, after which these become
- * the only qsort/bsearch in the library. The host test defines
- * K1K_HOST_TEST, which makes them ordinary definitions. */
+ * handles any element size. */
 #include <stdlib.h>
 #include <stddef.h>
-
-#if defined(__GNUC__) && !defined(K1K_HOST_TEST)
-#define K1K_WEAK __attribute__((weak))
-#else
-#define K1K_WEAK
-#endif
 
 static void swap_bytes(unsigned char *a, unsigned char *b, size_t size) {
     for (size_t i = 0; i < size; i++) {
@@ -39,8 +27,8 @@ static void sift_down(unsigned char *base, size_t root, size_t n, size_t size,
     }
 }
 
-K1K_WEAK void qsort(void *base, size_t n, size_t size,
-                    int (*cmp)(const void *, const void *)) {
+void qsort(void *base, size_t n, size_t size,
+           int (*cmp)(const void *, const void *)) {
     unsigned char *a = base;
     if (!a || size == 0 || n < 2) return;
     for (size_t i = n / 2; i > 0; i--) sift_down(a, i - 1, n, size, cmp);
@@ -50,8 +38,8 @@ K1K_WEAK void qsort(void *base, size_t n, size_t size,
     }
 }
 
-K1K_WEAK void *bsearch(const void *key, const void *base, size_t n, size_t size,
-                       int (*cmp)(const void *, const void *)) {
+void *bsearch(const void *key, const void *base, size_t n, size_t size,
+              int (*cmp)(const void *, const void *)) {
     const unsigned char *a = base;
     size_t lo = 0, hi = n;
     if (!a || size == 0) return NULL;
