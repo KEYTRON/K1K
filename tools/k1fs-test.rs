@@ -101,7 +101,6 @@ fn garbage_block() -> [u8; BLOCK] {
     g
 }
 
-
 const WARP_V1: &str = "k1k-demo-1.0.0";
 const WARP_V2: &str = "k1k-demo-2.0.0";
 const WARP_ACTIVE: &str = "/warp/active/k1k-demo";
@@ -175,7 +174,8 @@ fn warp_check(image: &str, blocks: u64) {
         fs.free_count() <= fs.sb.total_blocks,
         "block accounting must stay inside the volume"
     );
-    let active = warp_read(&fs, &mut disk, WARP_ACTIVE).expect("active record must never go missing");
+    let active =
+        warp_read(&fs, &mut disk, WARP_ACTIVE).expect("active record must never go missing");
     assert!(
         active == warp_record(WARP_V1) || active == warp_record(WARP_V2),
         "active record must be cleanly 1.0.0 or 2.0.0, got {:?}",
@@ -184,6 +184,7 @@ fn warp_check(image: &str, blocks: u64) {
 }
 
 fn main() {
+    crypt_vectors();
     let image = env::args().nth(1).expect("usage: k1fs-test <disk.img>");
     let file = OpenOptions::new()
         .read(true)
@@ -951,7 +952,6 @@ fn main() {
         many.dir_pages
     );
 
-
     // 26. The native WARP store on K1FS: long versioned names under
     //     /warp/store, a staged record under /warp/staging, the live one under
     //     /warp/active and the previous one under /warp/prev. Activation is a
@@ -1022,7 +1022,9 @@ fn main() {
     }
     warp_install(&mut fs, &mut disk, WARP_V1).expect("crash install 1.0.0");
     warp_activate(&mut fs, &mut disk, WARP_V1).expect("crash activate 1.0.0");
-    disk.0.seek(SeekFrom::Start(0)).expect("rewind for upgrade snapshot");
+    disk.0
+        .seek(SeekFrom::Start(0))
+        .expect("rewind for upgrade snapshot");
     let mut snap3 = Vec::new();
     disk.0.read_to_end(&mut snap3).expect("upgrade snapshot");
 
@@ -1044,12 +1046,16 @@ fn main() {
         let _ = warp_upgrade(&mut fs, &mut fd, WARP_V2);
         warp_check(&image, blocks);
     }
-    println!("k1fs: power cut at every write of a warp upgrade keeps one whole version: ok ({up_writes} cuts)");
+    println!(
+        "k1fs: power cut at every write of a warp upgrade keeps one whole version: ok ({up_writes} cuts)"
+    );
 
     let mut fs = K1fs::mount(&mut disk, blocks).expect("mount before rollback crash");
     warp_install(&mut fs, &mut disk, WARP_V2).expect("install 2.0.0");
     warp_activate(&mut fs, &mut disk, WARP_V2).expect("activate 2.0.0");
-    disk.0.seek(SeekFrom::Start(0)).expect("rewind for rollback snapshot");
+    disk.0
+        .seek(SeekFrom::Start(0))
+        .expect("rewind for rollback snapshot");
     let mut snap4 = Vec::new();
     disk.0.read_to_end(&mut snap4).expect("rollback snapshot");
 
@@ -1071,8 +1077,11 @@ fn main() {
         let _ = warp_activate(&mut fs, &mut fd, WARP_V1);
         warp_check(&image, blocks);
     }
-    println!("k1fs: power cut at every write of a warp rollback keeps one whole version: ok ({rb_writes} cuts)");
+    println!(
+        "k1fs: power cut at every write of a warp rollback keeps one whole version: ok ({rb_writes} cuts)"
+    );
 
+    crypt_volume(&image, blocks);
     println!("k1fs: all superblock, allocator, metadata and mutation checks passed");
 }
 
@@ -1198,4 +1207,183 @@ fn expect_old_state(image: &str, blocks: u64, generation: u64) {
         matches!(fs.lookup(&mut disk, "/DOC/B.TXT"), Err(K1fsErr::NoEnt)),
         "the new name must not exist after any cut"
     );
+}
+
+fn hex(s: &str) -> Vec<u8> {
+    s.split_whitespace()
+        .collect::<String>()
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap())
+        .collect()
+}
+fn crypt_vectors() {
+    use k1fs::crypt::*;
+    assert_eq!(
+        blake2b(b"abc", 64),
+        hex(
+            "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923"
+        )
+    );
+    assert_eq!(
+        argon2id(
+            &[1; 32],
+            &[2; 16],
+            KdfParams {
+                m_kib: 32,
+                t_cost: 3,
+                lanes: 4
+            },
+            &[3; 8],
+            &[4; 12]
+        )
+        .unwrap()
+        .as_slice(),
+        hex("0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659")
+    );
+    let key: [u8; 32] = hex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
+        .try_into()
+        .unwrap();
+    let nonce: [u8; 12] = hex("070000004041424344454647").try_into().unwrap();
+    let aad = hex("50515253c0c1c2c3c4c5c6c7");
+    let plaintext=b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+    let mut data = plaintext.to_vec();
+    let tag = seal(&key, &nonce, &aad, &mut data);
+    assert_eq!(
+        data,
+        hex(
+            "d31a8d34648e60db7b86afbc53ef7ec2 a4aded51296e08fea9e2b5a736ee62d6 3dbea45e8ca9671282fafb69da92728b 1a71de0a9e060b2905d6a5b67ecd3b36 92ddbd7f2d778b8c9803aee328091b58 fab324e4fad675945585808b4831d7bc 3ff4def08e4b7a9de576d26586cec64b 6116"
+        )
+    );
+    assert_eq!(tag.as_slice(), hex("1ae10b594f09e26a7e902ecbd0600691"));
+    open(&key, &nonce, &aad, &mut data, &tag).unwrap();
+    assert_eq!(data, plaintext);
+    println!("k1fs-crypt: RFC 7693/9106/8439 vectors: ok");
+}
+
+fn crypt_volume(image: &str, physical: u64) {
+    use fat::BlockDevice;
+    use k1fs::crypt::{CryptDisk, KdfParams};
+    let params = KdfParams {
+        m_kib: 256,
+        t_cost: 2,
+        lanes: 1,
+    };
+    let password = b"test owner passphrase";
+    let seed = core::array::from_fn(|i| i as u8);
+    let fresh = || Disk(restore(image, &vec![0; physical as usize * BLOCK]));
+    let mut disk = CryptDisk::format(fresh(), physical, password, &seed, params).unwrap();
+    let blocks = disk.blocks();
+    K1fs::mkfs(&mut disk, blocks).unwrap();
+    let mut fs = K1fs::mount(&mut disk, blocks).unwrap();
+    fs.init_root(&mut disk).unwrap();
+    for dir in [
+        "/warp",
+        "/warp/store",
+        "/warp/staging",
+        "/warp/active",
+        "/warp/prev",
+    ] {
+        fs.mkdir(&mut disk, dir).unwrap();
+    }
+    warp_install(&mut fs, &mut disk, WARP_V1).unwrap();
+    warp_activate(&mut fs, &mut disk, WARP_V1).unwrap();
+    let name = "/warp/store/secret-package.bin";
+    let payload = b"private payload in encrypted extents".repeat(300);
+    fs.create_file(&mut disk, name, &payload).unwrap();
+    let slot = disk
+        .add_passphrase(b"second password", &[77; 28], params)
+        .unwrap();
+    assert_eq!(slot, 1);
+    let mut disk = CryptDisk::unlock(disk.lock(), b"second password").unwrap();
+    disk.remove_slot(slot).unwrap();
+    assert!(disk.remove_slot(0).is_err());
+    drop(disk.lock());
+    let snapshot = std::fs::read(image).unwrap();
+    assert!(
+        !snapshot
+            .windows(b"secret-package.bin".len())
+            .any(|w| w == b"secret-package.bin")
+    );
+    assert!(
+        !snapshot
+            .windows(b"private payload in encrypted extents".len())
+            .any(|w| w == b"private payload in encrypted extents")
+    );
+    assert!(CryptDisk::unlock(Disk(restore(image, &snapshot)), b"wrong").is_err());
+    assert!(CryptDisk::unlock(Disk(restore(image, &snapshot)), b"second password").is_err());
+    let check = |disk: &mut CryptDisk<Disk>| {
+        let fs = K1fs::mount(disk, blocks).unwrap();
+        let inode = fs.lookup(disk, name).unwrap();
+        let mut read = vec![0; payload.len()];
+        assert_eq!(
+            fs.read_file(disk, &inode, 0, &mut read).unwrap(),
+            payload.len()
+        );
+        assert_eq!(read, payload);
+        assert_eq!(
+            warp_read(&fs, disk, WARP_ACTIVE).unwrap(),
+            warp_record(WARP_V1)
+        );
+        fs
+    };
+    let mut disk = CryptDisk::unlock(Disk(restore(image, &snapshot)), password).unwrap();
+    check(&mut disk);
+    let start = (1 + blocks.div_ceil(128)) as usize * BLOCK;
+    for offset in [start, BLOCK + 12, BLOCK + 28] {
+        let mut damaged = snapshot.clone();
+        damaged[offset] ^= 1;
+        let mut disk = CryptDisk::unlock(Disk(restore(image, &damaged)), password).unwrap();
+        assert!(disk.read(0, 8, &mut [0; BLOCK]).is_err());
+    }
+    let mut damaged = snapshot.clone();
+    damaged[24] ^= 1;
+    assert!(CryptDisk::unlock(Disk(restore(image, &damaged)), password).is_err());
+    let mut damaged = snapshot.clone();
+    damaged[start..start + BLOCK].copy_from_slice(&snapshot[start + BLOCK..start + 2 * BLOCK]);
+    let mut disk = CryptDisk::unlock(Disk(restore(image, &damaged)), password).unwrap();
+    assert!(disk.read(0, 8, &mut [0; BLOCK]).is_err());
+    let writes = {
+        let mut disk = CryptDisk::unlock(
+            CountingDisk {
+                file: restore(image, &snapshot),
+                writes: 0,
+            },
+            password,
+        )
+        .unwrap();
+        let mut fs = K1fs::mount(&mut disk, blocks).unwrap();
+        fs.create_file(&mut disk, "/new-file", b"new data").unwrap();
+        disk.lock().writes
+    };
+    for cut in 0..writes {
+        let mut disk = CryptDisk::unlock(
+            FaultDisk {
+                file: restore(image, &snapshot),
+                cut,
+            },
+            password,
+        )
+        .unwrap();
+        let mut fs = K1fs::mount(&mut disk, blocks).unwrap();
+        assert!(fs.create_file(&mut disk, "/new-file", b"new data").is_err());
+        drop(disk.lock());
+        let mut disk = CryptDisk::unlock(
+            Disk(
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(image)
+                    .unwrap(),
+            ),
+            password,
+        )
+        .unwrap();
+        let fs = check(&mut disk);
+        assert!(matches!(
+            fs.lookup(&mut disk, "/new-file"),
+            Err(K1fsErr::NoEnt)
+        ));
+    }
+    println!("k1fs-crypt: slots, mount, ciphertext, tamper, power cuts: ok ({writes} cuts)");
 }

@@ -64,6 +64,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::fat::BlockDevice;
+#[path = "k1fs_crypt.rs"]
+pub mod crypt;
 
 /// Logical block size; all K1FS structures are whole blocks.
 pub const BLOCK: usize = 4096;
@@ -342,9 +344,13 @@ impl K1fs {
     pub fn mount(dev: &mut impl BlockDevice, device_blocks: u64) -> Result<K1fs, K1fsErr> {
         let mut best: Option<(Superblock, u8)> = None;
         let mut bad_geometry = false;
+        let mut bad_io = false;
         for (slot, block_no) in [(b'A', SLOT_A_BLOCK), (b'B', SLOT_B_BLOCK)] {
             let mut raw = [0u8; BLOCK];
-            read_block(dev, block_no, &mut raw)?;
+            if read_block(dev, block_no, &mut raw).is_err() {
+                bad_io = true;
+                continue;
+            }
             let sb = match Superblock::decode(&raw, device_blocks) {
                 Ok(sb) => sb,
                 Err(K1fsErr::Inval) => {
@@ -363,6 +369,7 @@ impl K1fs {
         }
         let (sb, slot) = match best {
             Some(best) => best,
+            None if bad_io => return Err(K1fsErr::Io),
             None if bad_geometry => return Err(K1fsErr::Inval),
             None => return Err(K1fsErr::NoSuperblock),
         };

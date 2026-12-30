@@ -4,6 +4,8 @@
 // Usage:
 //   mkfs-k1fs format <k1fs.img>
 //   mkfs-k1fs verify <k1fs.img>
+//   mkfs-k1fs format-crypt <k1fs.img> <passphrase>
+//   mkfs-k1fs verify-crypt <k1fs.img> <passphrase>
 extern crate alloc;
 
 #[allow(dead_code)]
@@ -74,6 +76,48 @@ fn main() {
     let mut disk = Disk(file);
 
     match cmd.as_str() {
+        "format-crypt" => {
+            use k1fs::crypt::{CryptDisk, KdfParams};
+            let password = env::args().nth(3).expect("passphrase required");
+            let mut entropy = [0; 76];
+            std::fs::File::open("/dev/urandom")
+                .unwrap()
+                .read_exact(&mut entropy)
+                .unwrap();
+            let result = CryptDisk::format(
+                disk,
+                blocks,
+                password.as_bytes(),
+                &entropy,
+                KdfParams::default(),
+            );
+            for byte in &mut entropy {
+                unsafe { core::ptr::write_volatile(byte, 0) };
+            }
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+            let mut encrypted = result.expect("crypt format");
+            let blocks = encrypted.blocks();
+            K1fs::mkfs(&mut encrypted, blocks).unwrap();
+            let mut fs = K1fs::mount(&mut encrypted, blocks).unwrap();
+            fs.init_root(&mut encrypted).unwrap();
+            fs.create_file(&mut encrypted, "/README.k1fs", b"K1FS encrypted volume\n")
+                .unwrap();
+            encrypted.lock();
+            println!("mkfs-k1fs: format-crypt: ok ({blocks} blocks)");
+        }
+        "verify-crypt" => {
+            let password = env::args().nth(3).expect("passphrase required");
+            let mut encrypted =
+                k1fs::crypt::CryptDisk::unlock(disk, password.as_bytes()).expect("crypt unlock");
+            let blocks = encrypted.blocks();
+            let fs = K1fs::mount(&mut encrypted, blocks).unwrap();
+            let inode = fs.lookup(&mut encrypted, "/README.k1fs").unwrap();
+            let mut buf = vec![0; inode.size as usize];
+            fs.read_file(&mut encrypted, &inode, 0, &mut buf).unwrap();
+            assert_eq!(buf, b"K1FS encrypted volume\n");
+            println!("mkfs-k1fs: verify-crypt: ok");
+        }
+
         "format" => {
             K1fs::mkfs(&mut disk, blocks).expect("k1fs mkfs");
             let mut fs = K1fs::mount(&mut disk, blocks).expect("k1fs mount");
