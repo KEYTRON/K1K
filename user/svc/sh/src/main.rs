@@ -20,6 +20,7 @@ use core::cell::RefCell;
 
 use k1k_rt::file::{FileClient, Utf8DirEntry};
 use k1k_rt::fsproto::{self, MAX_PATH};
+use k1k_rt::netproto;
 use k1k_rt::{Cap, Error, Grant, granted, heap_stats, info, log, recv, rights};
 
 const PROMPT: &str = "k1k> ";
@@ -482,6 +483,9 @@ fn run(
         }
         "export" => export(term, env, rest),
         "warp" => warp(term, k1fs, rest),
+        "df" => df_cmd(term, fs, k1fs),
+        "ifconfig" => ifconfig_cmd(term, net),
+        "ss" => ss_cmd(term, net),
         "resolve" => resolve_cmd(term, net, rest),
         "run" => run_cmd(
             term,
@@ -540,6 +544,9 @@ fn help(term: &Term) {
     term.line("head <path> [n]      first n lines of a file (default 10)");
     term.line("wc <path>            lines, words and bytes of a file");
     term.line("warp [list|status]   WARP packages on the K1FS volume");
+    term.line("df                   filesystem block usage for / and /k1fs");
+    term.line("ifconfig             network interface address, MAC and RX/TX counters");
+    term.line("ss                   active TCP and UDP sockets");
     term.line("resolve <host>       resolve a hostname through net");
     term.line("run <path> [args...]   run a program and wait for it");
     term.line("runbg <path> [args...] run a program in the background");
@@ -772,6 +779,134 @@ fn resolve_cmd(term: &Term, net: Option<Cap>, rest: &str) {
             host, ip[0], ip[1], ip[2], ip[3]
         )),
         None => term.line("resolve: failed"),
+    }
+}
+
+fn df_cmd(term: &Term, fs: Option<Cap>, k1fs: Option<Cap>) {
+    term.line("MOUNT   TYPE   BLK   TOTAL     USED      FREE      USE%");
+    for (mount, cap) in [("/", fs), ("/k1fs", k1fs)] {
+        let Some(c) = cap else {
+            continue;
+        };
+        if let Ok(mut client) = FileClient::new(c, 1) {
+            if let Ok(st) = client.statfs() {
+                let kind = match st.fs_kind {
+                    fsproto::FS_KIND_FAT16 => "fat16",
+                    fsproto::FS_KIND_K1FS => "k1fs",
+                    _ => "other",
+                };
+                let used = st.total_blocks.saturating_sub(st.free_blocks);
+                let pct = if st.total_blocks > 0 {
+                    (used.saturating_mul(100)) / st.total_blocks
+                } else {
+                    0
+                };
+                term.line(&format!(
+                    "{:<7} {:<6} {:<5} {:<9} {:<9} {:<9} {}%",
+                    mount, kind, st.block_size, st.total_blocks, used, st.free_blocks, pct
+                ));
+            }
+            client.disconnect();
+        }
+    }
+}
+
+fn ifconfig_cmd(term: &Term, net: Option<Cap>) {
+    if net.is_none() {
+        term.line("ifconfig: net capability not granted");
+        return;
+    }
+    let Some(mut client) = netproto::NetClient::new() else {
+        term.line("ifconfig: cannot connect to net");
+        return;
+    };
+    match client.info() {
+        Ok(i) => {
+            term.line(&format!(
+                "eth0: inet {}.{}.{}.{}  netmask {}.{}.{}.{}  gw {}.{}.{}.{}",
+                i.ip[0],
+                i.ip[1],
+                i.ip[2],
+                i.ip[3],
+                i.mask[0],
+                i.mask[1],
+                i.mask[2],
+                i.mask[3],
+                i.gateway[0],
+                i.gateway[1],
+                i.gateway[2],
+                i.gateway[3],
+            ));
+            term.line(&format!(
+                "      ether {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}  dns {}.{}.{}.{}  msix {}",
+                i.mac[0],
+                i.mac[1],
+                i.mac[2],
+                i.mac[3],
+                i.mac[4],
+                i.mac[5],
+                i.dns[0],
+                i.dns[1],
+                i.dns[2],
+                i.dns[3],
+                if i.msix_enabled != 0 { "on" } else { "off" },
+            ));
+            term.line(&format!(
+                "      RX packets {} bytes {}   TX packets {} bytes {}",
+                i.rx_packets, i.rx_bytes, i.tx_packets, i.tx_bytes
+            ));
+            term.line(&format!(
+                "      sockets: tcp {} udp {}",
+                i.tcp_active, i.udp_active
+            ));
+        }
+        Err(_) => term.line("ifconfig: net INFO failed"),
+    }
+}
+
+fn ss_cmd(term: &Term, net: Option<Cap>) {
+    if net.is_none() {
+        term.line("ss: net capability not granted");
+        return;
+    }
+    let Some(mut client) = netproto::NetClient::new() else {
+        term.line("ss: cannot connect to net");
+        return;
+    };
+    let mut entries = [netproto::SockEntry::default(); 16];
+    match client.socks(&mut entries) {
+        Ok(n) => {
+            term.line("PROTO STATE       LOCAL   REMOTE");
+            for e in &entries[..n] {
+                let proto = match e.proto {
+                    6 => "tcp",
+                    17 => "udp",
+                    _ => "?",
+                };
+                let state = match e.state {
+                    netproto::SOCK_LISTEN => "LISTEN",
+                    netproto::SOCK_SYN_SENT => "SYN-SENT",
+                    netproto::SOCK_SYN_RECEIVED => "SYN-RECV",
+                    netproto::SOCK_ESTABLISHED => "ESTAB",
+                    netproto::SOCK_FIN_WAIT => "FIN-WAIT",
+                    netproto::SOCK_RESET => "RESET",
+                    netproto::SOCK_BOUND => "BOUND",
+                    _ => "CLOSED",
+                };
+                term.line(&format!(
+                    "{:<5} {:<11} :{:<6} {}.{}.{}.{}:{}",
+                    proto,
+                    state,
+                    e.local_port,
+                    e.remote_ip[0],
+                    e.remote_ip[1],
+                    e.remote_ip[2],
+                    e.remote_ip[3],
+                    e.remote_port
+                ));
+            }
+        }
+        Err(_) => term.line("ss: net SOCKS failed"),
     }
 }
 

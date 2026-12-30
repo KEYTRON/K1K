@@ -281,4 +281,19 @@ run_cmd "echo \$K1K_ROLE"
 expect_new_line 'server' "echo \$VAR did not expand the exported variable"
 echo "ok: echo \$VAR"
 
+run_cmd "df"
+expect_new 'fat16' "df did not report fat16 root volume"
+expect_new 'k1fs' "df did not report k1fs volume"
+echo "ok: df"
+
+run_cmd "ifconfig"
+expect_new '10.0.2.15' "ifconfig did not report leased IP"
+expect_new 'RX packets' "ifconfig did not report RX/TX counters"
+echo "ok: ifconfig"
+
+run_cmd "ss"
+expect_new 'LISTEN' "ss did not report listening TCP socket"
+expect_new ':8080' "ss did not report k1srv :8080"
+echo "ok: ss"
+
 echo "shell-test: all passed"

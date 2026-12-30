@@ -177,6 +177,8 @@ test-libc:
 	$(BUILD)/libc/argv-test
 	cc -O1 -Wall -Wextra -idirafter libc/include -o $(BUILD)/libc/proc-test libc/tests/proc-test.c
 	$(BUILD)/libc/proc-test
+	cc -O1 -Wall -Wextra -idirafter libc/include -o $(BUILD)/libc/posix-v3-test libc/tests/posix-v3-test.c
+	$(BUILD)/libc/posix-v3-test
 
 # FAT disk image: /SVC holds the service images and the manifest that says
 # which of them to start, with what capabilities. WARP stages /SVC: each service is
@@ -325,6 +327,7 @@ test: test-iso $(DISK) $(K1FS_DISK) test-fat test-k1fs
 		&& grep -q 'chello: mmap/large-malloc: ok' $(BUILD)/serial.log \
 		&& grep -q 'chello: getpid: ok' $(BUILD)/serial.log \
 		&& grep -q 'chello: proc-api: ok' $(BUILD)/serial.log \
+		&& grep -q 'chello: posix-dir-cwd: ok' $(BUILD)/serial.log \
 		&& grep -q 'chello: done' $(BUILD)/serial.log \
 		&& grep -q "started 'hello' from /SVC/HELLO.ELF" $(BUILD)/serial.log \
 		&& grep -q "started 'flaky' from /SVC/FLAKY.EOF" $(BUILD)/serial.log \
@@ -338,7 +341,7 @@ test: test-iso $(DISK) $(K1FS_DISK) test-fat test-k1fs
 # The shell, typed to through the emulated keyboard: kbd (ring 3) decodes the
 # keys and sends them to sh, which answers on the console. Needs socat.
 test-shell: iso $(DISK) $(K1FS_DISK)
-	@K1FS_DISK="$(K1FS_DISK)" sh tools/shell-test.sh $(ISO) $(DISK) $(QEMUFLAGS)
+	@K1FS_DISK="$(K1FS_DISK)" sh tools/shell-test.sh $(ISO) $(DISK) $(QEMU_NET) $(QEMUFLAGS)
 
 # The same autotest under KVM, where the machine is the host: the TSC is the
 # host's own, and the HPET is the chipset's real one. Two things have to be asked
