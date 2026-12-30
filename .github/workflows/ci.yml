@@ -39,15 +39,20 @@ jobs:
       - name: Boot test in QEMU (4 CPUs, NVMe disk)
         run: make test
 
+      - name: Hardware-clock boot test under KVM (4 CPUs, NVMe disk)
+        run: make test-kvm
+
       - name: Shell, typed to through the emulated keyboard
         run: make test-shell
 
-      - name: C library formatter against the host's printf
+      - name: C library host unit tests
         run: make test-libc
 
-      - name: Upload serial log
+      - name: Upload serial logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: serial-log
-          path: build/serial.log
+          path: |
+            build/serial.log
+            build/serial-kvm.log

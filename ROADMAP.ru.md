@@ -77,10 +77,10 @@
 ## K1OS на K1K
 - [x] K1OS загружается на K1K (boot-тест в CI на каждый push)
 - [x] Доставка бинарников сервисов в `/SVC` пакетами WARP: каждый сервис — пакет платформы `k1k-x86_64`, а `make disk` собирает `/SVC` и `MANIFEST.TXT` через `warp --root … --platform k1k-x86_64 install` (WARP 0.4.12; сам WARP на K1K пока не запускается, нужна libc)
-- [x] Серверный терминал и shell `sh` v4 поверх K1K: `kbd` шлёт клавиши в `sh`, тот отвечает через `Console` (`console_write`); опциональные капабилити в манифесте (`?k1fs`, `?net`, `control`), виртуальное пространство путей `/` (FAT16) + `/k1fs` (K1FS), UTF-8 `ls` (`LIST2`), `SYS_TASK_LIST` (`ps`, `free`), `SYS_WAIT`/`SYS_KILL` и одноразовый запуск программ (`run <path>`, `runbg <path>`, `kill <pid>`), статус пакетов `warp`, `resolve`, `head`, `wc`, `cd pwd cat write touch mkdir rm rmdir mv cp stat date uname clear uptime mem ver help`; проверяется вводом через QEMU (`make test-shell`)
+- [x] Серверный терминал и shell `sh` v5 поверх K1K: `kbd` шлёт клавиши в `sh`, тот отвечает через `Console` (`console_write`); опциональные капабилити в манифесте (`?k1fs`, `?net`, `control`), виртуальное пространство путей `/` (FAT16) + `/k1fs` (K1FS), UTF-8 `ls` (`LIST2`), `SYS_TASK_LIST` (`ps`, `free`), `SYS_WAIT`/`SYS_KILL` и одноразовый запуск программ с аргументами (`run <path> [args...]`, `runbg <path> [args...]`, `kill <pid>`), перенаправление вывода (`>` / `>>`), статус пакетов `warp`, `resolve`, `head`, `wc`, `cd pwd cat write touch mkdir rm rmdir mv cp stat date uname clear uptime mem ver help`; проверяется вводом через QEMU (`make test-shell`)
 - [x] Часы реального времени (CMOS RTC → `SYS_CLOCK_REALTIME`, `libc time()`, `date` в shell) и аппаратная энтропия (`RDRAND` с CPUID-проверкой и SplitMix64 fallback → `SYS_GETRANDOM`, `k1kc_entropy`), проверяется в `make test` (`chello: rtc/rng: ok`)
 - [x] Первая библиотека C для K1K (`libc/`): string/stdlib/stdio/ctype/errno/assert/time поверх небольшого слоя сисколлов на Rust (`user/libc-sys`); обычные программы на C собираются под `k1k-x86_64` и работают в ring 3 как сервисы (`user/c/chello`, доставляется WARP-пакетом; `make libc`, `make test-libc`)
-- [x] POSIX-слой в `libc/` (`open`/`read`/`write`/`lseek`/`close`/`stat`/`fstat` поверх `/` FAT16 и `/k1fs` K1FS, `getenv`/`setenv`/`unsetenv`, `clock_gettime`/`gettimeofday`, `rmdir`, POSIX-сокеты `socket`/`connect`/`bind`/`listen`/`accept`/`send`/`recv`/`sendto`/`recvfrom` + `inet_pton`/`inet_ntop` поверх `netproto`, а также `mmap`/`munmap` и крупный `malloc` на прямых страницах), проверяется в `chello: posix/env/clock: ok`, `chello: mmap/large-malloc: ok`, `netget: posix-socket: ok` и хост-тестах (`make test-libc`)
+- [x] POSIX-слой в `libc/` (`open`/`read`/`write`/`lseek`/`close`/`stat`/`fstat` поверх `/` FAT16 и `/k1fs` K1FS, разбор `argv`/`envp` из аргументов запуска, `getpid`, `getenv`/`setenv`/`unsetenv`, `clock_gettime`/`gettimeofday`, `rmdir`, POSIX-сокеты `socket`/`connect`/`bind`/`listen`/`accept`/`send`/`recv`/`sendto`/`recvfrom` + `inet_pton`/`inet_ntop` поверх `netproto`, а также `mmap`/`munmap` и крупный `malloc` на прямых страницах), проверяется в `chello: posix/env/clock: ok`, `chello: mmap/large-malloc: ok`, `chello: getpid: ok`, `netget: posix-socket: ok` и хост-тестах (`make test-libc`)
 - [ ] Полноценная libc (кандидат — musl): полноценные `fork()`/`execve()`, сигналы, pthreads и динамическая линковка для немодифицированных сторонних POSIX-программ
 - [x] Сетевой драйвер: `net`, сервис virtio-net в ring 3 (современный virtio через PCI capabilities, новый сисколл `dev_config`); находит шлюз по ARP и пингует его в `make test`
 - [x] DHCP-клиент в `net`: получает адрес, роутер и DNS (проверяется в `make test`)
@@ -132,7 +132,7 @@
 
 ## Другие архитектуры
 Сейчас K1K работает только на x86_64: весь код платформы (GDT/IDT, APIC, ACPI) написан под неё.
-- [ ] Слой `arch/` отделён от общего кода ядра
+- [x] Слой `arch/` отделён от общего кода ядра (фасад `kernel/src/arch/mod.rs` поверх приватного `#[cfg(target_arch = "x86_64")] mod x86_64` и `cpu.rs`; ноль прямых ссылок на `arch::x86_64` вне `kernel/src/arch/`)
 - [ ] aarch64 в QEMU (`virt`): контроллер прерываний GIC, таймер ARM, загрузка через Limine по UEFI
 - [ ] CI на aarch64
 - [ ] Apple Silicon: контроллер прерываний AIC, загрузка через m1n1 и U-Boot
@@ -145,7 +145,7 @@
 - [x] В `net` добавлены таблица маршрутов IPv4 (LPM) и сборка IPv4-фрагментов (legacy transitional virtio-net намеренно не поддерживается)
 - [x] `net` обслуживает до 8 одновременных TCP-сокетов (`LISTEN`/`ACCEPT`) и до 8 UDP-сокетов (`UDP_BIND`/`SENDTO`/`RECVFROM`/`CLOSE`) по IPC параллельно с исходящими клиентами
 - [x] Локальный UDP DNS-резолвер на хосте (`tools/fixture-server.py` на `:18793`, отвечает `k1k.test` / `fixture.k1k.test` → `10.0.2.2`), интегрирован в загрузку `net` и `netproto::RESOLVE`; `net] dns: k1k.test is 10.0.2.2` теперь обязательно проверяется в `make test` без внешнего интернета
-- [ ] `make test-kvm` не гоняется в CI после изменений шелла, libc и сети
+- [x] `make test-kvm` добавлен в CI (`.github/workflows/ci.yml` запускает `make test-kvm` и сохраняет `build/serial-kvm.log`)
 - [x] WARP 0.4.14 опубликован для всех 5 платформ (`linux-x86_64`, `linux-x86_64-static`, `linux-aarch64` через OrbStack, `macos-aarch64` и Termux `android-aarch64`) в GitHub Releases (`v0.4.14`) и в подписанном WARP-репозитории `k1os` (`KEYTRON/K1OS@packages`, синхронизировано с GitHub/GitLab/Forgejo)
 - [x] Ссылка на raw-индекс GitVerse у WARP-репозитория `k1os` проверена
   (2026-11-10): анонимного raw у GitVerse нет (веб-путь отдаёт 404, Public

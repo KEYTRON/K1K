@@ -184,13 +184,14 @@ fn two_paths(rest: &str) -> Option<(&str, &str)> {
 /// command runs exactly as before.
 fn split_redirect(line: &str) -> Option<(&str, &str, bool)> {
     let bytes = line.as_bytes();
-    let at = bytes.iter().rposition(|&b| b == b'>')?;
-    let append = bytes.get(at + 1) == Some(&b'>');
-    let target = line[at + 1 + usize::from(append)..].trim();
+    let last = bytes.iter().rposition(|&b| b == b'>')?;
+    let append = last > 0 && bytes[last - 1] == b'>';
+    let op_start = if append { last - 1 } else { last };
+    let target = line[last + 1..].trim();
     if target.is_empty() || target.contains('>') || target.contains(char::is_whitespace) {
         return None;
     }
-    let command = line[..at].trim_end();
+    let command = line[..op_start].trim_end();
     if command.is_empty() {
         return None;
     }

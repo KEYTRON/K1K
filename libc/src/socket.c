@@ -158,6 +158,7 @@ int bind(int fd, const struct sockaddr *addr, socklen_t len) {
 }
 
 int listen(int fd, int backlog) {
+    (void)backlog;
     struct sock *s = sock_slot(fd);
     if (!s) return -1;
     if (s->dgram) { errno = EOPNOTSUPP; return -1; }

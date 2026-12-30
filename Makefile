@@ -173,6 +173,8 @@ test-libc:
 	$(BUILD)/libc/warpinit-test
 	cc -O1 -Wall -Wextra -idirafter libc/include -o $(BUILD)/libc/socket-mmap-test libc/tests/socket-mmap-test.c
 	$(BUILD)/libc/socket-mmap-test
+	cc -O1 -Wall -Wextra -idirafter libc/include -o $(BUILD)/libc/argv-test libc/tests/argv-test.c
+	$(BUILD)/libc/argv-test
 
 # FAT disk image: /SVC holds the service images and the manifest that says
 # which of them to start, with what capabilities. WARP stages /SVC: each service is
@@ -319,6 +321,7 @@ test: test-iso $(DISK) $(K1FS_DISK) test-fat test-k1fs
 		&& grep -q 'chello: rtc/rng: ok' $(BUILD)/serial.log \
 		&& grep -q 'chello: posix/env/clock: ok' $(BUILD)/serial.log \
 		&& grep -q 'chello: mmap/large-malloc: ok' $(BUILD)/serial.log \
+		&& grep -q 'chello: getpid: ok' $(BUILD)/serial.log \
 		&& grep -q 'chello: done' $(BUILD)/serial.log \
 		&& grep -q "started 'hello' from /SVC/HELLO.ELF" $(BUILD)/serial.log \
 		&& grep -q "started 'flaky' from /SVC/FLAKY.EOF" $(BUILD)/serial.log \

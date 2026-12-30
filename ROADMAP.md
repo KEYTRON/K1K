@@ -81,10 +81,10 @@ Stages go in order: `[x]` is done, `[ ]` is planned. The current stage is the fi
 ## K1OS on K1K
 - [x] K1OS boots on K1K (boot test in CI on every push)
 - [x] Service binaries delivered to `/SVC` as WARP packages: every service is a package for the platform `k1k-x86_64`, and `make disk` stages `/SVC` and `MANIFEST.TXT` with `warp --root … --platform k1k-x86_64 install` (WARP 0.4.12; WARP itself does not run on K1K yet, it needs a C library)
-- [x] Server terminal and shell `sh` v4 on K1K: `kbd` sends keys to `sh`, which answers through `Console` (`console_write`); optional manifest capabilities (`?k1fs`, `?net`, `control`), dual-volume VFS `/` (FAT16) + `/k1fs` (K1FS), UTF-8 `ls` (`LIST2`), `SYS_TASK_LIST` (`ps`, `free`), `SYS_WAIT`/`SYS_KILL` + oneshot spawn (`run <path>`, `runbg <path>`, `kill <pid>`), `warp` package/pending status, `resolve`, `head`, `wc`, `cd pwd cat write touch mkdir rm rmdir mv cp stat date uname clear uptime mem ver help`; tested by typing through QEMU (`make test-shell`)
+- [x] Server terminal and shell `sh` v5 on K1K: `kbd` sends keys to `sh`, which answers through `Console` (`console_write`); optional manifest capabilities (`?k1fs`, `?net`, `control`), dual-volume VFS `/` (FAT16) + `/k1fs` (K1FS), UTF-8 `ls` (`LIST2`), `SYS_TASK_LIST` (`ps`, `free`), `SYS_WAIT`/`SYS_KILL` + oneshot spawn (`run <path> [args...]`, `runbg <path> [args...]`, `kill <pid>`), output redirection (`>` / `>>`), `warp` package/pending status, `resolve`, `head`, `wc`, `cd pwd cat write touch mkdir rm rmdir mv cp stat date uname clear uptime mem ver help`; tested by typing through QEMU (`make test-shell`)
 - [x] Wall-clock time (CMOS RTC → `SYS_CLOCK_REALTIME`, `libc time()`, `date` in `sh`) and hardware entropy (`RDRAND` with CPUID check and SplitMix64 fallback → `SYS_GETRANDOM`, `k1kc_entropy`), verified in `make test` (`chello: rtc/rng: ok`)
 - [x] A first C library for K1K (`libc/`): string/stdlib/stdio/ctype/errno/assert/time over a small Rust syscall layer (`user/libc-sys`), so ordinary C programs build for `k1k-x86_64` and run in ring 3 as services (`user/c/chello`, shipped as a WARP package; `make libc`, `make test-libc`)
-- [x] POSIX layer in `libc/` (`open`/`read`/`write`/`lseek`/`close`/`stat`/`fstat` routed across `/` FAT16 and `/k1fs` K1FS, `getenv`/`setenv`/`unsetenv`, `clock_gettime`/`gettimeofday`, `rmdir`, POSIX `socket`/`connect`/`bind`/`listen`/`accept`/`send`/`recv`/`sendto`/`recvfrom` + `inet_pton`/`inet_ntop` over `netproto`, and page-backed `mmap`/`munmap` + direct-page large `malloc`), verified by `chello: posix/env/clock: ok`, `chello: mmap/large-malloc: ok`, `netget: posix-socket: ok` and host unit tests (`make test-libc`)
+- [x] POSIX layer in `libc/` (`open`/`read`/`write`/`lseek`/`close`/`stat`/`fstat` routed across `/` FAT16 and `/k1fs` K1FS, `argv`/`envp` from launch args, `getpid`, `getenv`/`setenv`/`unsetenv`, `clock_gettime`/`gettimeofday`, `rmdir`, POSIX `socket`/`connect`/`bind`/`listen`/`accept`/`send`/`recv`/`sendto`/`recvfrom` + `inet_pton`/`inet_ntop` over `netproto`, and page-backed `mmap`/`munmap` + direct-page large `malloc`), verified by `chello: posix/env/clock: ok`, `chello: mmap/large-malloc: ok`, `chello: getpid: ok`, `netget: posix-socket: ok` and host unit tests (`make test-libc`)
 - [ ] A fuller libc (musl is the candidate): full POSIX `fork()`/`execve()`, signals, pthreads and dynamic linking for unmodified third-party POSIX binaries
 - [x] A network driver: `net`, a virtio-net service in ring 3 (modern virtio over PCI capabilities, new syscall `dev_config`); resolves the gateway with ARP and pings it in `make test`
 - [x] DHCP client in `net`: leases the address, router and DNS server (checked in `make test`)
@@ -130,7 +130,7 @@ Stages go in order: `[x]` is done, `[ ]` is planned. The current stage is the fi
 
 ## Other architectures
 K1K runs only on x86_64 today: all platform code (GDT/IDT, APIC, ACPI) is written for it.
-- [ ] An `arch/` layer separated from the common kernel code
+- [x] An `arch/` layer separated from the common kernel code (`kernel/src/arch/mod.rs` facade over a private `#[cfg(target_arch = "x86_64")] mod x86_64` backend + `cpu.rs`; zero direct `arch::x86_64` references outside `kernel/src/arch/`)
 - [ ] aarch64 in QEMU (`virt`): GIC interrupt controller, ARM timer, boot through Limine over UEFI
 - [ ] CI on aarch64
 - [ ] Apple Silicon: the AIC interrupt controller, boot through m1n1 and U-Boot
@@ -143,7 +143,7 @@ Rough edges noticed along the way; none blocks the current work, all are worth c
 - [x] `net` has a longest-prefix-match IPv4 routing table and bounded IPv4 fragment reassembly (legacy transitional virtio-net stays unsupported by design)
 - [x] `net` serves up to 8 concurrent TCP sockets (`LISTEN`/`ACCEPT`) and up to 8 concurrent UDP sockets (`UDP_BIND`/`SENDTO`/`RECVFROM`/`CLOSE`) over IPC alongside outbound clients
 - [x] Local host-side UDP DNS responder (`tools/fixture-server.py` on `:18793`, serving `k1k.test` / `fixture.k1k.test` → `10.0.2.2`) wired into `net` boot and `netproto::RESOLVE`; `net] dns: k1k.test is 10.0.2.2` is now required by `make test` without needing upstream DNS
-- [ ] `make test-kvm` is not run in CI after the shell, libc and network changes
+- [x] `make test-kvm` is run in CI (`.github/workflows/ci.yml` runs `make test-kvm` and uploads `build/serial-kvm.log`)
 - [x] WARP 0.4.14 is published for all 5 platforms (`linux-x86_64`, `linux-x86_64-static`, `linux-aarch64` via OrbStack, `macos-aarch64`, and Termux `android-aarch64`) in both GitHub Releases (`v0.4.14`) and the signed `k1os` WARP repository (`KEYTRON/K1OS@packages`, synced to GitHub/GitLab/Forgejo)
 - [ ] The GitVerse raw index link of the `k1os` WARP repository has not been checked with the client
 - [ ] Uncommitted `ci/runner/*` changes in K1OS belong to another project's runner and wait for the owner's decision
