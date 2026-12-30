@@ -14,6 +14,8 @@
 #include <time.h>
 #include <sys/time.h>
 #include <fcntl.h>
+#include <signal.h>
+#include <sys/wait.h>
 #include <k1k.h>
 
 static int by_value(const void *a, const void *b) {
@@ -200,6 +202,24 @@ int main(int argc, char **argv) {
     if (argc > 1) {
         printf("chello: argv[1]=%s (argc=%d)\n", argv[1], argc);
         for (int i = 0; i < argc; i++) printf("chello: argv[%d]=%s\n", i, argv[i]);
+    }
+
+    /* The POSIX process API. This program holds no 'control' capability, so
+       kill is refused with EPERM and nothing is terminated; waitpid on a task
+       that never existed fails. Both prove the syscalls are wired. */
+    int wstatus = 0;
+    errno = 0;
+    int waited = waitpid(99999, &wstatus, WNOHANG);
+    int wait_err = errno;
+    errno = 0;
+    int killed = kill(1, SIGTERM);
+    int kill_err = errno;
+    if (waited == -1 && wait_err != 0 && killed == -1 && kill_err == EPERM) {
+        printf("chello: proc-api: ok\n");
+    } else {
+        printf("chello: proc-api: FAILED (waitpid %d errno %d, kill %d errno %d)\n",
+               waited, wait_err, killed, kill_err);
+        return 1;
     }
 
     printf("chello: done\n");

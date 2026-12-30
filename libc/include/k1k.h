@@ -26,6 +26,17 @@ void k1kc_free(void *ptr, size_t size);
 int k1kc_load(const char *path, size_t path_len, unsigned char **out, size_t *out_len);
 void k1kc_unload(unsigned char *ptr, size_t len);
 
+/* Processes, over SYS_WAIT / SYS_KILL / SYS_SPAWN_DESC.
+   k1kc_wait: the pid once the task exited (its code in *out_code), 0 with
+   nohang while it still runs, -1 no such task, -2 invalid arguments.
+   k1kc_kill: 0, -1 without the 'control' capability, -2 no such task.
+   k1kc_spawn_elf: the new pid, or -1 without 'control', -2 no such file,
+   -3 any other failure. args carries the extra launch-argument lines
+   ("args=...", "env=NAME=VALUE"); argv0=, caps= and oneshot=1 are added. */
+int k1kc_wait(int pid, int nohang, int64_t *out_code);
+int k1kc_kill(int pid, int code);
+int k1kc_spawn_elf(const char *path, size_t path_len, const char *args, size_t args_len);
+
 /* The writable file API; needs the fs capability (FAT16 volume). With an
    optional k1fs capability a second, native volume appears at /k1fs: paths
    that are "/k1fs" or start with "/k1fs/" are routed to it with the prefix

@@ -915,3 +915,148 @@ pub extern "C" fn k1kc_munmap_pages(ptr: *mut u8, pages: usize) -> c_int {
     }
     0
 }
+
+/// Wait for task `pid` to finish.  Returns the pid once it exited and stores
+/// its exit code in `*out_code`; 0 when `nohang` is set and the task is
+/// still running; -1 when there is no such task; -2 on invalid arguments.
+///
+/// # Safety
+/// `out_code` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn k1kc_wait(pid: c_int, nohang: c_int, out_code: *mut i64) -> c_int {
+    if pid < 1 || out_code.is_null() {
+        return -2;
+    }
+    match k1k_rt::wait_task(pid as u32, nohang != 0) {
+        Ok(code) => {
+            unsafe { *out_code = code };
+            pid
+        }
+        Err(k1k_rt::Error::Again) => 0,
+        Err(_) => -1,
+    }
+}
+
+/// Terminate task `pid` through the `control` capability: 0 on success,
+/// -1 (EPERM) without the capability or when the kernel refuses, -2 (ESRCH)
+/// when there is no such task.
+#[unsafe(no_mangle)]
+pub extern "C" fn k1kc_kill(pid: c_int, code: c_int) -> c_int {
+    let _ = code;
+    let Some(ctl) = granted("control") else {
+        return -1;
+    };
+    if pid < 1 {
+        return -2;
+    }
+    match k1k_rt::kill_task(ctl, pid as u32) {
+        Ok(()) => 0,
+        Err(k1k_rt::Error::Inval) => -2,
+        Err(_) => -1,
+    }
+}
+
+/// Load the ELF image at `path` (on `/` or `/k1fs`) and start it as a
+/// oneshot task that inherits this task's `fs`, `k1fs`, `net` and
+/// `console` capabilities.  `args` carries the extra launch-argument lines
+/// (`args=...`, `env=NAME=VALUE`); `argv0=`, `caps=` and `oneshot=1`
+/// are added here.  Returns the new pid, or -1 without `control`, -2 when
+/// there is no such file, -3 on any other failure.
+///
+/// # Safety
+/// `path` must be valid for `path_len` bytes and `args` for `args_len`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn k1kc_spawn_elf(
+    path: *const u8,
+    path_len: usize,
+    args: *const u8,
+    args_len: usize,
+) -> c_int {
+    if path.is_null() || path_len == 0 {
+        return -2;
+    }
+    let Some(ctl) = granted("control") else {
+        return -1;
+    };
+    let path_str =
+        match core::str::from_utf8(unsafe { core::slice::from_raw_parts(path, path_len) }) {
+            Ok(s) => s,
+            Err(_) => return -2,
+        };
+
+    let mut data: *mut u8 = core::ptr::null_mut();
+    let mut len: usize = 0;
+    let rc = unsafe { k1kc_load(path, path_len, &mut data, &mut len) };
+    if rc != 0 || data.is_null() || len == 0 {
+        if !data.is_null() {
+            unsafe { k1kc_unload(data, len) };
+        }
+        return if rc == -3 { -2 } else { -3 };
+    }
+
+    let size = len;
+    let pages = size.div_ceil(4096).max(1);
+    let img = match k1k_rt::mem_create(pages) {
+        Ok(c) => c,
+        Err(_) => {
+            unsafe { k1kc_unload(data, len) };
+            return -3;
+        }
+    };
+    let dst = match k1k_rt::mem_map(img, true) {
+        Ok(p) => p,
+        Err(_) => {
+            unsafe { k1kc_unload(data, len) };
+            return -3;
+        }
+    };
+    unsafe { core::ptr::copy_nonoverlapping(data, dst, size) };
+    unsafe { k1kc_unload(data, len) };
+
+    // The child gets the capabilities this task holds, never control or tty.
+    let mut grants: Vec<k1k_rt::Grant> = Vec::new();
+    let mut caps = String::new();
+    for (name, right) in [
+        ("fs", rights::SEND),
+        ("k1fs", rights::SEND),
+        ("net", rights::SEND),
+        ("console", rights::MAP_WRITE),
+    ] {
+        if let Some(c) = granted(name) {
+            if !caps.is_empty() {
+                caps.push(',');
+            }
+            let slot = grants.len();
+            caps.push_str(name);
+            caps.push('=');
+            if slot >= 10 {
+                caps.push((b'0' + (slot / 10) as u8) as char);
+            }
+            caps.push((b'0' + (slot % 10) as u8) as char);
+            grants.push(k1k_rt::Grant::with(c, right));
+        }
+    }
+
+    let mut blob = String::new();
+    blob.push_str("argv0=");
+    blob.push_str(path_str);
+    blob.push('\n');
+    if !args.is_null() && args_len > 0 {
+        let extra = unsafe { core::slice::from_raw_parts(args, args_len) };
+        if let Ok(text) = core::str::from_utf8(extra) {
+            blob.push_str(text);
+        }
+    }
+    blob.push_str("caps=");
+    blob.push_str(&caps);
+    blob.push_str("\noneshot=1");
+
+    let leaf = path_str.rsplit('/').next().unwrap_or(path_str);
+    let stem = leaf.split('.').next().unwrap_or(leaf);
+
+    match k1k_rt::spawn_with(ctl, img, size, stem, &grants, &blob) {
+        Ok(pid) => pid as c_int,
+        Err(k1k_rt::Error::Perm) => -1,
+        Err(_) => -3,
+    }
+}

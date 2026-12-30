@@ -65,6 +65,9 @@ type_line() {   # type_line <text>: letters, digits, space, / . -
         case "$c" in
             ' ') key spc ;; '/') key slash ;; '.') key dot ;; '-') key minus ;;
             '>') key shift-dot ;;
+            '|') key shift-backslash ;;
+            '=') key equal ;;
+            '_') key shift-minus ;;
             [A-Z])
                 lower="$(printf '%s' "$c" | tr 'A-Z' 'a-z')"
                 key "shift-$lower"
@@ -217,5 +220,24 @@ fi
 run_cmd "kill $BG_PID"
 expect_new "killed pid $BG_PID" "kill $BG_PID did not confirm"
 echo "ok: runbg, ps, and kill manage a background program"
+
+# --- pipes, grep, env/export and hexdump (shell v6) ---
+run_cmd "ps | grep sh"
+expect_new 'sh' "ps | grep sh did not filter the task list"
+echo "ok: ps | grep sh"
+
+run_cmd "ls /SVC | grep SH.ELF"
+expect_new 'SH.ELF' "ls /SVC | grep SH.ELF did not print the entry"
+echo "ok: ls /SVC | grep SH.ELF"
+
+run_cmd "export K1K_ROLE=server"
+run_cmd "env | grep K1K_ROLE"
+expect_new 'K1K_ROLE=server' "env did not show the exported variable"
+echo "ok: export and env"
+
+run_cmd "hexdump /README.TXT 16"
+expect_new '00000000' "hexdump did not print an offset column"
+expect_new 'K1K' "hexdump did not show the ASCII column"
+echo "ok: hexdump"
 
 echo "shell-test: all passed"

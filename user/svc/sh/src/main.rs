@@ -131,6 +131,7 @@ fn main() -> ! {
     term.put(PROMPT);
 
     let mut cwd = String::from("/");
+    let mut env = seed_env();
     let mut line = String::new();
     loop {
         let Ok(msg) = recv(tty) else {
@@ -140,7 +141,16 @@ fn main() -> ! {
         match msg.words[0] as u8 {
             b'\n' | b'\r' => {
                 term.put("\n");
-                dispatch(&term, fs, k1fs, net, control, &mut cwd, line.trim());
+                dispatch(
+                    &term,
+                    fs,
+                    k1fs,
+                    net,
+                    control,
+                    &mut cwd,
+                    &mut env,
+                    line.trim(),
+                );
                 line.clear();
                 term.put(PROMPT);
             }
@@ -207,10 +217,11 @@ fn dispatch(
     net: Option<Cap>,
     control: Option<Cap>,
     cwd: &mut String,
+    env: &mut Vec<(String, String)>,
     line: &str,
 ) {
     let Some((command, target, append)) = split_redirect(line) else {
-        run(term, fs, k1fs, net, control, cwd, line);
+        pipeline(term, fs, k1fs, net, control, cwd, env, line);
         return;
     };
     // Resolved before the capture starts, so a bad path is reported on screen.
@@ -218,9 +229,76 @@ fn dispatch(
         return;
     };
     term.begin_capture();
-    run(term, fs, k1fs, net, control, cwd, command);
+    pipeline(term, fs, k1fs, net, control, cwd, env, command);
     let captured = term.end_capture();
     redirect(term, fs, k1fs, &path, append, captured.as_bytes());
+}
+
+/// Run the stages of `cmd1 | cmd2 | cmd3`.  Every stage but the last has its
+/// output captured and handed to the next one as its standard input; the last
+/// stage writes to the console (or to the redirection target).
+fn pipeline(
+    term: &Term,
+    fs: Option<Cap>,
+    k1fs: Option<Cap>,
+    net: Option<Cap>,
+    control: Option<Cap>,
+    cwd: &mut String,
+    env: &mut Vec<(String, String)>,
+    line: &str,
+) {
+    let stages = split_pipeline(line);
+    let last = stages.len().saturating_sub(1);
+    let mut input: Option<String> = None;
+    for (i, stage) in stages.iter().enumerate() {
+        let stage = *stage;
+        if i == last {
+            run(
+                term,
+                fs,
+                k1fs,
+                net,
+                control,
+                cwd,
+                env,
+                stage,
+                input.as_deref(),
+            );
+        } else {
+            term.begin_capture();
+            run(
+                term,
+                fs,
+                k1fs,
+                net,
+                control,
+                cwd,
+                env,
+                stage,
+                input.as_deref(),
+            );
+            input = Some(term.end_capture());
+        }
+    }
+}
+
+/// Split a command line at every unquoted `|`.
+fn split_pipeline(line: &str) -> Vec<&str> {
+    let mut stages: Vec<&str> = Vec::new();
+    let mut start = 0usize;
+    let mut quoted = false;
+    for (i, b) in line.bytes().enumerate() {
+        match b {
+            b'"' => quoted = !quoted,
+            b'|' if !quoted => {
+                stages.push(line[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    stages.push(line[start..].trim());
+    stages
 }
 
 /// Write what a redirected command printed into its target file: `>` replaces
@@ -276,7 +354,9 @@ fn run(
     net: Option<Cap>,
     control: Option<Cap>,
     cwd: &mut String,
+    env: &mut Vec<(String, String)>,
     line: &str,
+    stdin: Option<&str>,
 ) {
     let (cmd, rest) = split_word(line);
     match cmd {
@@ -294,12 +374,20 @@ fn run(
                 list_dir(term, c, &path, add_k1fs)
             });
         }
-        "cat" => {
-            let Some(path) = required_path(term, "cat", cwd, rest) else {
-                return;
-            };
-            cat(term, fs, k1fs, &path);
-        }
+        "cat" => match stdin {
+            Some(text) if rest.is_empty() => {
+                term.put(text);
+                if !text.ends_with('\n') {
+                    term.put("\n");
+                }
+            }
+            _ => {
+                let Some(path) = required_path(term, "cat", cwd, rest) else {
+                    return;
+                };
+                cat(term, fs, k1fs, &path);
+            }
+        },
         "write" => write_command(term, fs, k1fs, cwd, rest),
         "touch" => {
             let Some(path) = required_path(term, "touch", cwd, rest) else {
@@ -368,12 +456,48 @@ fn run(
             term.line(&format!("heap: {} B in {} block(s)", h.in_use, h.live));
             term.line(&format!("tasks: {}", tasks.len()));
         }
-        "head" => head(term, fs, k1fs, cwd, rest),
-        "wc" => wc(term, fs, k1fs, cwd, rest),
+        "head" => match stdin {
+            Some(text) if rest.is_empty() || rest.parse::<usize>().is_ok() => {
+                head_text(term, text, rest.parse::<usize>().unwrap_or(10));
+            }
+            _ => head(term, fs, k1fs, cwd, rest),
+        },
+        "wc" => match stdin {
+            Some(text) if rest.is_empty() => wc_text(term, text, "-"),
+            _ => wc(term, fs, k1fs, cwd, rest),
+        },
+        "grep" => grep(term, fs, k1fs, cwd, rest, stdin),
+        "hexdump" => hexdump(term, fs, k1fs, cwd, rest),
+        "env" => {
+            for (key, value) in env.iter() {
+                term.line(&format!("{}={}", key, value));
+            }
+        }
+        "export" => export(term, env, rest),
         "warp" => warp(term, k1fs, rest),
         "resolve" => resolve_cmd(term, net, rest),
-        "run" => run_cmd(term, fs, k1fs, net, control, cwd, rest, false),
-        "runbg" => run_cmd(term, fs, k1fs, net, control, cwd, rest, true),
+        "run" => run_cmd(
+            term,
+            fs,
+            k1fs,
+            net,
+            control,
+            cwd,
+            env.as_slice(),
+            rest,
+            false,
+        ),
+        "runbg" => run_cmd(
+            term,
+            fs,
+            k1fs,
+            net,
+            control,
+            cwd,
+            env.as_slice(),
+            rest,
+            true,
+        ),
         "kill" => kill_cmd(term, control, rest),
         "ver" => term.line(&format!(
             "K1K {} - shell, task {}",
@@ -416,6 +540,11 @@ fn help(term: &Term) {
     term.line("ver                  version and task id");
     term.line("clear                clear the terminal");
     term.line("echo <text>          print text");
+    term.line("env                  print the shell environment");
+    term.line("export KEY=VAL       set or replace an environment variable");
+    term.line("grep <pat> [path]    lines containing <pat>, from a file or a pipe");
+    term.line("hexdump <path> [n]   hex and ASCII dump (default 256 B, max 1024 B)");
+    term.line("cmd1 | cmd2          pipe the output of cmd1 into cmd2");
     term.line("cmd > <path>         write the command's output to a file");
     term.line("cmd >> <path>        append the command's output to a file");
 }
@@ -642,6 +771,7 @@ fn run_cmd(
     net: Option<Cap>,
     control: Option<Cap>,
     cwd: &str,
+    env: &[(String, String)],
     rest: &str,
     background: bool,
 ) {
@@ -813,6 +943,13 @@ fn run_cmd(
     if !extra_args.is_empty() {
         args.push_str("args=");
         args.push_str(extra_args);
+        args.push('\n');
+    }
+    for (key, value) in env {
+        args.push_str("env=");
+        args.push_str(key);
+        args.push('=');
+        args.push_str(value);
         args.push('\n');
     }
     args.push_str("caps=");
@@ -1284,3 +1421,156 @@ fn print_date(term: &Term) {
 }
 
 k1k_rt::main!(main);
+
+/// Bytes `hexdump` shows when no count is given, and the most it will read.
+const HEXDUMP_DEFAULT: usize = 256;
+const HEXDUMP_MAX: usize = 1024;
+
+/// The environment every shell starts with.
+fn seed_env() -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = Vec::new();
+    env.push((String::from("PATH"), String::from("/SVC")));
+    env.push((String::from("OS"), String::from("K1OS")));
+    env.push((String::from("SHELL"), String::from("/SVC/SH.ELF")));
+    env
+}
+
+/// `export KEY=VAL`: set a variable, or replace the value of one that is
+/// already set.
+fn export(term: &Term, env: &mut Vec<(String, String)>, rest: &str) {
+    let (assignment, extra) = split_word(rest);
+    if assignment.is_empty() || !extra.is_empty() {
+        term.line("usage: export KEY=VAL");
+        return;
+    }
+    let Some((key, value)) = assignment.split_once('=') else {
+        term.line("usage: export KEY=VAL");
+        return;
+    };
+    let key = key.trim();
+    if key.is_empty() {
+        term.line("usage: export KEY=VAL");
+        return;
+    }
+    for entry in env.iter_mut() {
+        if entry.0 == key {
+            entry.1 = String::from(value);
+            return;
+        }
+    }
+    env.push((String::from(key), String::from(value)));
+}
+
+/// `grep <pattern> [path]`: the lines that contain `pattern` (a plain,
+/// case-sensitive substring), from a file or from the pipe feeding the command.
+fn grep(
+    term: &Term,
+    fs: Option<Cap>,
+    k1fs: Option<Cap>,
+    cwd: &str,
+    rest: &str,
+    stdin: Option<&str>,
+) {
+    let (pattern, path_arg) = split_word(rest);
+    if pattern.is_empty() {
+        term.line("usage: grep <pattern> [path]");
+        return;
+    }
+    let text = if path_arg.is_empty() {
+        match stdin {
+            Some(text) => String::from(text),
+            None => {
+                term.line("usage: grep <pattern> [path]");
+                return;
+            }
+        }
+    } else {
+        let Some(path) = path_or_report(term, "grep", cwd, path_arg) else {
+            return;
+        };
+        let Some(bytes) = read_text(term, fs, k1fs, "grep", &path) else {
+            return;
+        };
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    for line in text.lines() {
+        if line.contains(pattern) {
+            term.line(line);
+        }
+    }
+}
+
+/// `hexdump <path> [bytes]`: sixteen bytes per line, hex on the left and the
+/// printable ASCII on the right.
+fn hexdump(term: &Term, fs: Option<Cap>, k1fs: Option<Cap>, cwd: &str, rest: &str) {
+    let (name, count) = split_word(rest);
+    if name.is_empty() {
+        term.line("usage: hexdump <path> [bytes]");
+        return;
+    }
+    let limit = if count.is_empty() {
+        HEXDUMP_DEFAULT
+    } else {
+        match count.parse::<usize>() {
+            Ok(n) => n.min(HEXDUMP_MAX),
+            Err(_) => {
+                term.line("usage: hexdump <path> [bytes]");
+                return;
+            }
+        }
+    };
+    let Some(path) = path_or_report(term, "hexdump", cwd, name) else {
+        return;
+    };
+    let result = with_vol(term, fs, k1fs, path.volume, |c| {
+        read_up_to(c, &path.native, limit)
+    });
+    let Some(result) = result else {
+        return;
+    };
+    let preview = match result {
+        Ok(preview) => preview,
+        Err(e) => {
+            report_io(term, "hexdump", &path.virtual_path, e);
+            return;
+        }
+    };
+    let bytes = &preview.bytes;
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let end = (offset + 16).min(bytes.len());
+        let chunk = &bytes[offset..end];
+        let mut hex = String::new();
+        let mut ascii = String::new();
+        for b in chunk {
+            hex.push_str(&format!("{:02x} ", b));
+            ascii.push(if (0x20..=0x7e).contains(b) {
+                *b as char
+            } else {
+                '.'
+            });
+        }
+        term.line(&format!("{:08x}  {:<48}|{}|", offset, hex, ascii));
+        offset = end;
+    }
+}
+
+/// The first `n` lines of a pipe's text.
+fn head_text(term: &Term, text: &str, n: usize) {
+    let mut shown = 0usize;
+    for line in text.lines() {
+        if shown >= n {
+            break;
+        }
+        term.line(line);
+        shown += 1;
+    }
+}
+
+/// Lines, words and bytes of a pipe's text.
+fn wc_text(term: &Term, text: &str, label: &str) {
+    let lines = text.bytes().filter(|b| *b == b'\n').count()
+        + usize::from(!text.is_empty() && !text.ends_with('\n'));
+    let words = text.split_whitespace().count();
+    term.line(&format!("{} {} {} {}", lines, words, text.len(), label));
+}
