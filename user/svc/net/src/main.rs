@@ -204,7 +204,7 @@ fn main() -> ! {
 
 /// Slot 0 is the device, slot 1 the request endpoint.
 const REQUESTS: Cap = Cap(1);
-const MAX_CLIENTS: usize = 8;
+const MAX_CLIENTS: usize = 32;
 
 /// Reply `(status, value, extra)` to the client, if it has told us where.
 fn reply(to: Option<Cap>, status: u64, value: u64, extra: u64) {
@@ -326,15 +326,33 @@ impl<'a> Service<'a> {
         {
             return Some(i);
         }
-        let i = self.clients.iter().position(|c| c.is_none())?;
-        self.clients[i] = Some(NetClient {
+        let free = self.clients.iter().position(|c| c.is_none()).or_else(|| {
+            // Reclaim slots left behind by exited/restarted tasks via SYS_TASK_LIST.
+            let alive = k1k_rt::task_list();
+            let mut reclaimed = None;
+            for (idx, slot) in self.clients.iter_mut().enumerate() {
+                if let Some(c) = slot.as_ref()
+                    && !alive.iter().any(|t| u64::from(t.id) == c.task)
+                {
+                    if let Some(ep) = c.reply_to {
+                        let _ = k1k_rt::cap_drop(ep);
+                    }
+                    *slot = None;
+                    if reclaimed.is_none() {
+                        reclaimed = Some(idx);
+                    }
+                }
+            }
+            reclaimed
+        })?;
+        self.clients[free] = Some(NetClient {
             task,
             buf: None,
             reply_to: None,
             default_sock: None,
             pending: None,
         });
-        Some(i)
+        Some(free)
     }
 
     fn reply_client(&self, client: usize, status: u64, value: u64, extra: u64) {
