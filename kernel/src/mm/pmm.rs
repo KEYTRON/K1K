@@ -2,10 +2,10 @@
 //! memory map. One bit per 4 KiB frame; the bitmap itself lives in the largest
 //! usable region and is accessed through the HHDM.
 
+use crate::arch::interrupts;
 use core::ptr::addr_of_mut;
 use limine::memmap::{Entry, MEMMAP_BOOTLOADER_RECLAIMABLE, MEMMAP_USABLE};
 use spin::Mutex;
-use x86_64::instructions::interrupts;
 use x86_64::structures::paging::{FrameAllocator, FrameDeallocator, PhysFrame, Size4KiB};
 use x86_64::{PhysAddr, VirtAddr};
 

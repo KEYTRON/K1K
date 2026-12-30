@@ -21,7 +21,7 @@ mod sched;
 mod service;
 mod syscall;
 
-use arch::x86_64::clock;
+use arch::clock;
 use core::panic::PanicInfo;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -37,7 +37,7 @@ fn spin_a_little() {
 
 #[unsafe(no_mangle)]
 extern "C" fn kmain() -> ! {
-    arch::x86_64::early_init();
+    arch::init_early();
     console::init_framebuffer();
 
     println!();
@@ -79,7 +79,7 @@ extern "C" fn kmain() -> ! {
     }
 
     klog!("cpu", "GDT/TSS/IDT loaded");
-    x86_64::instructions::interrupts::int3();
+    arch::breakpoint();
     klog!("cpu", "breakpoint trap returned OK");
 
     mm::init();
@@ -126,18 +126,17 @@ extern "C" fn kmain() -> ! {
     klog!("k1k", "milestone 2 reached: pmm + vmm + heap");
 
     sched::init();
-    arch::x86_64::syscall::init();
-    arch::x86_64::interrupts::init();
-    arch::x86_64::rtc::init();
-    arch::x86_64::rng::init();
-    arch::x86_64::interrupts::enable();
+    arch::init_bsp();
+    arch::rtc::init();
+    arch::rng::init();
+    arch::interrupts::enable();
     klog!("irq", "interrupts on");
-    arch::x86_64::pci::init();
+    arch::pci::init();
     // The HPET is a PCI function, so the platform timer can only be found once
     // the bus has been scanned.
     clock::init_platform_timer();
     klog!("sys", "syscall/sysret enabled");
-    arch::x86_64::smp::start_aps();
+    arch::smp::start_aps();
 
     let ep = ipc::Endpoint::new();
     sched::spawn_kernel("kthread-a", kthread_ticker, 300);
@@ -184,12 +183,12 @@ extern "C" fn kmain() -> ! {
             autotest_ms / 1000
         );
     }
-    let deadline = arch::x86_64::interrupts::uptime_ms() + autotest_ms;
+    let deadline = arch::interrupts::uptime_ms() + autotest_ms;
     // Sleeping rather than `hlt`: this code runs on the boot processor's default
     // context, which is only scheduled when that CPU has nothing else to do — and
     // on a machine where it has just started six services, that is not soon. A
     // sleeper is woken by the tick whatever else is running.
-    while autotest && arch::x86_64::interrupts::uptime_ms() < deadline {
+    while autotest && arch::interrupts::uptime_ms() < deadline {
         sched::sleep_ms(20);
     }
 
@@ -209,7 +208,7 @@ extern "C" fn kmain() -> ! {
     klog!(
         "k1k",
         "--- autotest summary at {} ms ---",
-        arch::x86_64::interrupts::uptime_ms()
+        arch::interrupts::uptime_ms()
     );
 
     // Grow the heap with the application processors already running: the pages
@@ -234,7 +233,7 @@ extern "C" fn kmain() -> ! {
         klog!(
             "heap",
             "grew with {} cpu(s) up: {} KiB -> {} KiB in {} region(s) for {} MiB of boxes, sum {}",
-            arch::x86_64::percpu::count(),
+            arch::percpu::count(),
             before.region_bytes / 1024,
             grew.region_bytes / 1024,
             grew.regions,
@@ -300,8 +299,8 @@ extern "C" fn kmain() -> ! {
         let mut baseline = None;
         let mut sampled = 0;
         let mut auxed = 0;
-        for cpu in 0..arch::x86_64::percpu::count() {
-            let Some(pc) = arch::x86_64::percpu::by_id(cpu) else {
+        for cpu in 0..arch::percpu::count() {
+            let Some(pc) = arch::percpu::by_id(cpu) else {
                 continue;
             };
             let sample = pc.tsc_sample.load(core::sync::atomic::Ordering::Relaxed);
@@ -368,9 +367,9 @@ extern "C" fn kmain() -> ! {
             );
         }
         // The clock has to move forward, and by about as much as a sleep.
-        let t0 = arch::x86_64::interrupts::uptime_ns();
-        x86_64::instructions::interrupts::without_interrupts(|| spin_a_little());
-        let t1 = arch::x86_64::interrupts::uptime_ns();
+        let t0 = arch::interrupts::uptime_ns();
+        crate::arch::without_interrupts(|| spin_a_little());
+        let t1 = arch::interrupts::uptime_ns();
         assert!(t1 > t0, "the clock stood still: {t0} then {t1}");
         klog!(
             "clock",
@@ -400,9 +399,9 @@ extern "C" fn kmain() -> ! {
 
     let mut ap_switches = 0u64;
     let mut ipi_total = 0u32;
-    for cpu in 0..arch::x86_64::percpu::count() {
-        if let Some(pc) = arch::x86_64::percpu::by_id(cpu) {
-            let (sent, done) = arch::x86_64::ipi::stats(pc);
+    for cpu in 0..arch::percpu::count() {
+        if let Some(pc) = arch::percpu::by_id(cpu) {
+            let (sent, done) = arch::ipi::stats(pc);
             ipi_total += sent;
             klog!(
                 "smp",
@@ -430,7 +429,7 @@ extern "C" fn kmain() -> ! {
         st.free_kib / 1024,
         flaky_restarts
     );
-    let smp_ok = arch::x86_64::percpu::count() == 1 || ap_switches > 0;
+    let smp_ok = arch::percpu::count() == 1 || ap_switches > 0;
     if !smp_ok {
         klog!("k1k", "FAIL: application processors never ran a task");
     }
@@ -449,20 +448,20 @@ extern "C" fn kmain() -> ! {
         klog!(
             "k1k",
             "autotest passed: ring 3 + capabilities + self-healing supervisor on {} cpu(s)",
-            arch::x86_64::percpu::count()
+            arch::percpu::count()
         );
-        arch::x86_64::qemu_exit(0x10);
+        arch::qemu_exit(0x10);
     } else {
         klog!("k1k", "FAIL: flaky service was not restarted");
-        arch::x86_64::qemu_exit(0x11);
+        arch::qemu_exit(0x11);
     }
 }
 
 /// Whether any CPU acknowledged fewer IPIs than it was sent.
 fn ap_ipi_gap() -> bool {
-    (0..arch::x86_64::percpu::count()).any(|cpu| {
-        arch::x86_64::percpu::by_id(cpu).is_some_and(|pc| {
-            let (sent, done) = arch::x86_64::ipi::stats(pc);
+    (0..arch::percpu::count()).any(|cpu| {
+        arch::percpu::by_id(cpu).is_some_and(|pc| {
+            let (sent, done) = arch::ipi::stats(pc);
             sent != done
         })
     })
@@ -476,7 +475,7 @@ extern "C" fn kthread_ticker(period_ms: u64) {
             "tick {} (task {}) at {} ms",
             i,
             id,
-            arch::x86_64::interrupts::uptime_ms()
+            arch::interrupts::uptime_ms()
         );
         sched::sleep_ms(period_ms);
     }
@@ -506,15 +505,7 @@ extern "C" fn kthread_ipc_client(ep_raw: u64) {
 /// `user_task_entry`.
 extern "C" fn cpu_hog_entry(_: u64) {
     let entry = sched::with_current(|t| t.user.expect("user task without entry"));
-    let sel = arch::x86_64::gdt::selectors();
-    unsafe {
-        arch::x86_64::context::enter_user(
-            entry.rip,
-            entry.rsp,
-            sel.user_code.0 as u64,
-            sel.user_data.0 as u64,
-        )
-    }
+    unsafe { crate::arch::trap::enter_user(entry.rip, entry.rsp) }
 }
 
 /// Desk Card #43: spawn a ring-3 task that spins in pure user mode with zero
@@ -555,14 +546,14 @@ fn spawn_cpu_hog() -> Option<sched::task::TaskId> {
     let mut asp = mm::vmm::AddressSpace::new()?;
     // Code page: read-only + executable (the kernel writes through the HHDM,
     // so the user mapping does not need to be writable).
-    asp.map_user_range(x86_64::VirtAddr::new(CODE_VA), 1, mm::vmm::Flags::empty())
+    asp.map_user_range(arch::VirtAddr::new(CODE_VA), 1, mm::vmm::Flags::empty())
         .ok()?;
-    asp.write_user(x86_64::VirtAddr::new(CODE_VA), &code);
+    asp.write_user(arch::VirtAddr::new(CODE_VA), &code);
     // User stack: 16 pages, writable, not executable.
     let stack_pages = 16usize;
     let stack_bottom = mm::vmm::USER_STACK_TOP - (stack_pages as u64) * 4096;
     asp.map_user_range(
-        x86_64::VirtAddr::new(stack_bottom),
+        arch::VirtAddr::new(stack_bottom),
         stack_pages,
         mm::vmm::Flags::WRITABLE | mm::vmm::Flags::NO_EXECUTE,
     )
@@ -593,13 +584,13 @@ fn test_ring3_preemption() {
     // Wait for the hog to be scheduled and preempted at least once via
     // `ret_from_user`. The quantum is 10 ticks (10 ms); the hog spins for
     // far longer than that, so a preemption must happen quickly.
-    let deadline = arch::x86_64::interrupts::uptime_ms() + 5000;
+    let deadline = arch::interrupts::uptime_ms() + 5000;
     let preempts = loop {
         sched::sleep_ms(20);
         let n = sched::PREEMPT_FROM_USER
             .load(Ordering::Relaxed)
             .saturating_sub(before);
-        if n > 0 || arch::x86_64::interrupts::uptime_ms() > deadline {
+        if n > 0 || arch::interrupts::uptime_ms() > deadline {
             break n;
         }
     };
@@ -621,14 +612,14 @@ fn test_ring3_preemption() {
     // The hog bounds its own loop and then executes `ud2`, which kills it
     // through `on_user_fault` → `exit_current`. Wait for the supervisor to
     // reap it, proving no task slot or page leaks.
-    let deadline = arch::x86_64::interrupts::uptime_ms() + 15000;
+    let deadline = arch::interrupts::uptime_ms() + 15000;
     loop {
         sched::sleep_ms(50);
         if sched::with_task(hog_id, |_| ()).is_none() {
             klog!("sched", "cpu-hog task {} reaped cleanly", hog_id);
             break;
         }
-        if arch::x86_64::interrupts::uptime_ms() > deadline {
+        if arch::interrupts::uptime_ms() > deadline {
             klog!(
                 "sched",
                 "FAIL: cpu-hog task {} was not reaped after ud2",
@@ -641,7 +632,7 @@ fn test_ring3_preemption() {
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    x86_64::instructions::interrupts::disable();
+    arch::interrupts::disable();
     console::_print_force(format_args!("\n!! KERNEL PANIC: {}\n", info));
-    arch::x86_64::qemu_exit(0x20);
+    arch::qemu_exit(0x20);
 }

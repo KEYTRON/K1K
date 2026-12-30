@@ -21,12 +21,12 @@
 //! without the other, and the revocation work later only has to take the right
 //! back.
 
+use crate::arch::interrupts;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
-use x86_64::instructions::interrupts;
 
 use crate::sched::{self, task::TaskId};
 

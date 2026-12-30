@@ -1,11 +1,11 @@
 //! System call dispatcher and user-memory access helpers.
 
+use crate::arch::{PhysAddr, VirtAddr};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use x86_64::{PhysAddr, VirtAddr};
 
-use crate::arch::x86_64::interrupts as irq;
-use crate::arch::x86_64::{rng, rtc};
+use crate::arch::interrupts as irq;
+use crate::arch::{rng, rtc};
 use crate::ipc::{Endpoint, IpcError, Message};
 use crate::mm::pmm::{FRAME_SIZE, phys_to_virt};
 use crate::notify::{Notify, Wait};
@@ -387,7 +387,7 @@ fn sys_dev_config(slot: u64, buf: u64) -> i64 {
     }) else {
         return EPERM;
     };
-    let words = crate::arch::x86_64::pci::config_space(&dev.pci);
+    let words = crate::arch::pci::config_space(&dev.pci);
     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     match copy_to_user(buf, &bytes) {
         Ok(()) => 0,
@@ -698,7 +698,7 @@ fn sys_dev_irq(dev_slot: u64) -> i64 {
     else {
         return EPERM;
     };
-    let Some(obj) = crate::arch::x86_64::irq::msix(&dev.pci) else {
+    let Some(obj) = crate::arch::irq::msix(&dev.pci) else {
         return EINVAL;
     };
     insert_cap(Capability {
@@ -723,14 +723,7 @@ fn sys_port_in(slot: u64, offset: u64, width: u64) -> i64 {
         Ok(p) => p,
         Err(e) => return e,
     };
-    use x86_64::instructions::port::Port;
-    unsafe {
-        match width {
-            1 => Port::<u8>::new(port).read() as i64,
-            2 => Port::<u16>::new(port).read() as i64,
-            _ => Port::<u32>::new(port).read() as i64,
-        }
-    }
+    unsafe { crate::arch::port_in(port, width) }.unwrap_or_else(|e| e)
 }
 
 fn sys_port_out(slot: u64, offset: u64, width: u64, value: u64) -> i64 {
@@ -738,15 +731,7 @@ fn sys_port_out(slot: u64, offset: u64, width: u64, value: u64) -> i64 {
         Ok(p) => p,
         Err(e) => return e,
     };
-    use x86_64::instructions::port::Port;
-    unsafe {
-        match width {
-            1 => Port::<u8>::new(port).write(value as u8),
-            2 => Port::<u16>::new(port).write(value as u16),
-            _ => Port::<u32>::new(port).write(value as u32),
-        }
-    }
-    0
+    unsafe { crate::arch::port_out(port, width, value) }.map_or_else(|e| e, |()| 0)
 }
 
 fn sys_info(buf: u64) -> i64 {

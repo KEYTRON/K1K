@@ -30,10 +30,10 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use crate::arch::VirtAddr;
+use crate::arch::interrupts;
 use k1k_alloc::{GlobalHeap, Region, Supply};
 use spin::Mutex;
-use x86_64::VirtAddr;
-use x86_64::instructions::interrupts;
 
 use super::pmm;
 use super::vmm::{self, Flags};

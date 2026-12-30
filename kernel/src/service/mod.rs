@@ -5,14 +5,14 @@
 //! A few services are embedded in the kernel image (drivers and the file
 //! system); everything else is loaded from disk by `fs` through `spawn`.
 
+use crate::arch::VirtAddr;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use spin::Mutex;
-use x86_64::VirtAddr;
 
-use crate::arch::x86_64::{context, gdt, interrupts as irq, irq as irqobj, pci};
+use crate::arch::{interrupts as irq, irq as irqobj, pci};
 use crate::ipc::Endpoint;
 use crate::klog;
 use crate::loader;
@@ -494,15 +494,7 @@ fn write_boot_info(
 
 extern "C" fn user_task_entry(_: u64) {
     let entry = sched::with_current(|t| t.user.expect("user task without entry"));
-    let sel = gdt::selectors();
-    unsafe {
-        context::enter_user(
-            entry.rip,
-            entry.rsp,
-            sel.user_code.0 as u64,
-            sel.user_data.0 as u64,
-        )
-    }
+    unsafe { crate::arch::trap::enter_user(entry.rip, entry.rsp) }
 }
 
 pub fn start_all() {

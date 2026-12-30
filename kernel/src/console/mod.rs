@@ -5,7 +5,7 @@ pub mod fb;
 use core::fmt::{self, Write};
 use spin::Mutex;
 
-use crate::arch::x86_64::serial::SERIAL;
+use crate::arch::serial::SERIAL;
 
 pub static FB_CONSOLE: Mutex<Option<fb::FbConsole>> = Mutex::new(None);
 
@@ -20,7 +20,7 @@ pub fn init_framebuffer() {
 
 #[doc(hidden)]
 pub fn _print(args: fmt::Arguments) {
-    x86_64::instructions::interrupts::without_interrupts(|| {
+    crate::arch::without_interrupts(|| {
         SERIAL.lock().write_fmt(args).ok();
         if let Some(con) = FB_CONSOLE.lock().as_mut() {
             con.write_fmt(args).ok();
@@ -32,7 +32,7 @@ pub fn _print(args: fmt::Arguments) {
 /// as they are and to the framebuffer through its own control-character
 /// handling (a backspace erases there). Bytes that are not ASCII are shown as `?`.
 pub fn write_raw(bytes: &[u8]) {
-    x86_64::instructions::interrupts::without_interrupts(|| {
+    crate::arch::without_interrupts(|| {
         let mut serial = SERIAL.lock();
         let mut fb = FB_CONSOLE.lock();
         for &b in bytes {

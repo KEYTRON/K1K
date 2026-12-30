@@ -109,3 +109,13 @@ pub unsafe extern "C" fn enter_user(_rip: u64, _rsp: u64, _user_cs: u64, _user_s
         "iretq",
     );
 }
+
+/// Read the return address from a suspended context's saved stack frame.
+///
+/// # Safety
+/// The saved stack pointer must permit reading the return-address slot.
+#[inline]
+pub unsafe fn saved_return_address(sp: usize) -> u64 {
+    let offset = core::mem::offset_of!(SavedFrame, rip);
+    unsafe { core::ptr::read_unaligned((sp as *const u8).add(offset) as *const u64) }
+}

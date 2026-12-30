@@ -3,6 +3,7 @@ use x86_64::registers::control::{Cr4, Cr4Flags};
 
 use super::{acpi, apic, clock, idt, percpu, pic};
 use crate::klog;
+pub use x86_64::instructions::interrupts::{are_enabled, disable, without_interrupts};
 
 pub const TIMER_HZ: u32 = 1000;
 
@@ -69,4 +70,12 @@ pub fn on_timer() {
     clock::on_tick();
     apic::eoi();
     crate::sched::on_tick();
+}
+
+pub use x86_64::instructions::hlt as halt_once;
+
+pub fn halt_loop() -> ! {
+    loop {
+        halt_once();
+    }
 }

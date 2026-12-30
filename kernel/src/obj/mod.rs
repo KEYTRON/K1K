@@ -6,12 +6,12 @@
 //! model: no UIDs, no ambient authority. Capabilities move between tasks only
 //! by being sent over an endpoint, and only if the sender holds `GRANT`.
 
+use crate::arch::PhysFrame;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use x86_64::structures::paging::PhysFrame;
 
-use crate::arch::x86_64::irq::IrqObject;
-use crate::arch::x86_64::pci::PciDevice;
+use crate::arch::irq::IrqObject;
+use crate::arch::pci::PciDevice;
 use crate::ipc::Endpoint;
 use crate::mm::pmm;
 use crate::notify::Notify;

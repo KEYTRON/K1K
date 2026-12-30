@@ -24,11 +24,8 @@ use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use spin::Mutex;
-use x86_64::VirtAddr;
-use x86_64::instructions::interrupts;
-use x86_64::registers::control::{Cr3, Cr3Flags};
 
-use crate::arch::x86_64::{context, gdt, interrupts as irq, ipi, percpu};
+use crate::arch::{context, cpu, interrupts, ipi, percpu};
 use crate::klog;
 use task::{State, Task, TaskId};
 
@@ -114,7 +111,7 @@ static EXIT_RING: Mutex<ExitRing> = Mutex::new(ExitRing {
 /// Record a task's exit code in the ring, overwriting the oldest entry when
 /// full. Called from `exit_current` with interrupts already disabled.
 fn record_exit(id: TaskId, code: i64) {
-    x86_64::instructions::interrupts::without_interrupts(|| {
+    crate::arch::without_interrupts(|| {
         let mut ring = EXIT_RING.lock();
         let head = ring.head;
         ring.entries[head] = (id, code);
@@ -129,7 +126,7 @@ fn record_exit(id: TaskId, code: i64) {
 /// still waiting in the table to be reaped. `None` when the task has not
 /// finished (or never existed).
 pub fn try_exit_code(id: TaskId) -> Option<i64> {
-    if let Some(code) = x86_64::instructions::interrupts::without_interrupts(|| {
+    if let Some(code) = crate::arch::without_interrupts(|| {
         let ring = EXIT_RING.lock();
         for i in 0..ring.count {
             let idx = (ring.head + EXIT_RING_SIZE - ring.count + i) % EXIT_RING_SIZE;
@@ -214,17 +211,6 @@ fn running() -> &'static Task {
     unsafe { &*percpu::get().current_task }
 }
 
-/// The top of the stack this code is running on, which is the stack a boot
-/// context belongs to.
-#[inline]
-fn here() -> u64 {
-    let sp: u64;
-    unsafe {
-        core::arch::asm!("mov {0}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags))
-    };
-    sp | 15
-}
-
 /// The body of a CPU's idle task: halt, and look for work after every interrupt.
 extern "C" fn idle_entry(_arg: u64) {
     interrupts::enable();
@@ -247,7 +233,7 @@ pub fn register_idle_cpu() -> TaskId {
         if cpu != 0 {
             let id = s.next_id;
             s.next_id += 1;
-            let mut t = Task::boot(id, "idle", true, here());
+            let mut t = Task::boot(id, "idle", true, cpu::boot_stack_top());
             t.claim_cpu(cpu);
             // It is running before any switch: it *is* this CPU's context.
             t.set_running();
@@ -280,7 +266,7 @@ pub fn register_idle_cpu() -> TaskId {
 
         let boot_id = s.next_id;
         s.next_id += 1;
-        let mut boot = Task::boot(boot_id, "kmain", false, here());
+        let mut boot = Task::boot(boot_id, "kmain", false, cpu::boot_stack_top());
         boot.claim_cpu(cpu);
         boot.set_running();
         let boot_ptr: *mut Task = &mut *boot;
@@ -301,7 +287,7 @@ pub fn init() {
     klog!(
         "sched",
         "initialised on cpu 0 (idle task {id}, quantum {} ms), one run queue per cpu",
-        QUANTUM_TICKS * 1000 / irq::TIMER_HZ
+        QUANTUM_TICKS * 1000 / interrupts::TIMER_HZ
     );
 }
 
@@ -496,11 +482,6 @@ fn task_ptr_ok(task: *mut Task) -> bool {
     true
 }
 
-/// The word at the end of a suspended task's frame: where `switch_context`'s
-/// final `ret` will take the CPU. `SavedFrame` is
-/// `[r15, r14, r13, r12, rbx, rbp, rip]`, so the return address is 48 bytes in.
-const RIP_SLOT: u64 = 48;
-
 /// Check that a task's frame really has a return address in it.
 ///
 /// A task that is suspended where returning is not a plain `ret` — inside a trap
@@ -511,10 +492,8 @@ fn check_rip(t: &Task, sp: usize) {
     if sp == 0 || !from_kernel_heap(sp as *const u8) {
         return;
     }
-    let rip = unsafe {
-        core::ptr::read_unaligned((sp as *const u8).add(RIP_SLOT as usize) as *const u64)
-    };
-    let fresh = rip == crate::arch::x86_64::context::task_trampoline as *const () as u64;
+    let rip = unsafe { context::saved_return_address(sp) };
+    let fresh = rip == crate::arch::context::task_trampoline as *const () as u64;
     // Where the kernel's own statics begin. Code is below that and data is
     // above it, so a "return address" that points into the run queue arrays is
     // exactly as wrong as one that points at address 4 — and only the first is
@@ -767,7 +746,7 @@ pub fn schedule() {
 
     let kstack_top = next.kstack_top();
     if kstack_top != 0 {
-        gdt::set_kernel_stack(VirtAddr::new(kstack_top));
+        cpu::set_kernel_stack(kstack_top);
         pc.kstack_top = kstack_top;
     }
     let cr3 = next
@@ -775,9 +754,7 @@ pub fn schedule() {
         .as_ref()
         .map(|a| a.cr3())
         .unwrap_or_else(crate::mm::vmm::kernel_pml4);
-    if Cr3::read().0 != cr3 {
-        unsafe { Cr3::write(cr3, Cr3Flags::empty()) };
-    }
+    unsafe { cpu::activate_address_space(cr3) };
     check_rip(next, next.ctx_sp as usize);
     let prev_sp_ptr = unsafe { core::ptr::addr_of_mut!((*prev).ctx_sp) };
     let next_sp = next.ctx_sp;
@@ -864,13 +841,13 @@ pub fn yield_now() {
 /// instead of sitting idle next to a busy one. Interrupts go back on for the
 /// `hlt`, since a `schedule` that finds nothing returns rather than switching.
 pub fn idle_wait() {
-    x86_64::instructions::hlt();
+    crate::arch::hlt();
     interrupts::without_interrupts(schedule);
     interrupts::enable();
 }
 
 pub fn sleep_ms(ms: u64) {
-    let until = irq::ticks() + (ms * irq::TIMER_HZ as u64).div_ceil(1000).max(1);
+    let until = interrupts::ticks() + (ms * interrupts::TIMER_HZ as u64).div_ceil(1000).max(1);
     interrupts::without_interrupts(|| {
         let me = percpu::get().current;
         with_current(|t| {
@@ -1067,7 +1044,7 @@ pub fn on_tick() {
     // that prints, and it is why the sleeper list is swept in place into arrays
     // on this stack rather than into a `Vec`.
     const MAX_DUE: usize = 64;
-    let now = irq::ticks();
+    let now = interrupts::ticks();
     let pc = percpu::get();
     let cur = running();
 

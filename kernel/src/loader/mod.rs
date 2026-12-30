@@ -1,6 +1,6 @@
 //! Static ELF64 loader for ring-3 services.
 
-use x86_64::VirtAddr;
+use crate::arch::VirtAddr;
 
 use crate::mm::pmm::FRAME_SIZE;
 use crate::mm::vmm::{AddressSpace, Flags};

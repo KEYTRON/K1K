@@ -2,10 +2,10 @@
 //! other, to drivers, or receive device interrupts. A message may carry one
 //! capability, which is how authority is delegated between tasks.
 
+use crate::arch::interrupts;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use spin::Mutex;
-use x86_64::instructions::interrupts;
 
 use crate::obj::Capability;
 use crate::sched::{self, task::TaskId};

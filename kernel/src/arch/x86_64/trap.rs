@@ -187,3 +187,13 @@ fn kernel_panic(what: &str, frame: &TrapFrame) -> ! {
     );
     panic!("unrecoverable CPU exception in kernel mode");
 }
+
+/// Enter user mode using the platform's user segment selectors.
+///
+/// # Safety
+/// The caller must have installed the task's address space and user stack.
+#[inline]
+pub unsafe fn enter_user(rip: u64, rsp: u64) -> ! {
+    let sel = super::gdt::selectors();
+    unsafe { super::context::enter_user(rip, rsp, sel.user_code.0 as u64, sel.user_data.0 as u64) }
+}

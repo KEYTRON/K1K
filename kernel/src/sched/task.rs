@@ -3,7 +3,7 @@ use alloc::vec;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use spin::Mutex;
 
-use crate::arch::x86_64::context;
+use crate::arch::context;
 use crate::mm::vmm::AddressSpace;
 use crate::obj::CapTable;
 

@@ -13,7 +13,7 @@ use x86_64::structures::paging::{
 use x86_64::{PhysAddr, VirtAddr};
 
 use super::pmm::{self, GlobalFrameAllocator, phys_to_virt};
-use crate::arch::x86_64::percpu;
+use crate::arch::percpu;
 use crate::obj::MemoryObject;
 
 pub use x86_64::structures::paging::PageTableFlags as Flags;
@@ -103,7 +103,7 @@ fn announce_shared(start: VirtAddr, len: u64) {
             start.as_u64() + len,
             percpu::count()
         );
-        crate::arch::x86_64::ipi::flush_shared_range(start, VirtAddr::new(start.as_u64() + len));
+        crate::arch::ipi::flush_shared_range(start, VirtAddr::new(start.as_u64() + len));
     }
 }
 
@@ -426,7 +426,7 @@ impl Drop for AddressSpace {
         // supervisor rules out before a task is reaped — this makes the
         // guarantee hold even if that ever changes.
         if percpu::count() > 1 {
-            crate::arch::x86_64::ipi::shootdown_all(self.pml4.start_address());
+            crate::arch::ipi::shootdown_all(self.pml4.start_address());
         }
         self.unmap_shared();
         self.free_user_half();
