@@ -13,6 +13,7 @@ mod arch;
 mod boot;
 mod console;
 mod ipc;
+mod klog;
 mod loader;
 mod mm;
 mod notify;

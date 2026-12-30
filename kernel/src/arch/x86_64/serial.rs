@@ -44,6 +44,7 @@ impl SerialPort {
             }
             self.data.write(b);
         }
+        crate::klog::push_bytes(&[b]);
     }
 }
 

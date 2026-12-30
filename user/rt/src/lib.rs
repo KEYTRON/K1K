@@ -127,6 +127,7 @@ pub mod sys {
     pub const TASK_LIST: u64 = 32;
     pub const WAIT: u64 = 33;
     pub const KILL: u64 = 34;
+    pub const DMESG: u64 = 35;
 }
 
 /// Maximum capabilities one `spawn` can hand over.
@@ -988,6 +989,20 @@ pub fn info() -> Info {
         uptime_ms: buf[0],
         task_id: buf[1] as u32,
     }
+}
+
+/// Copy the latest kernel log bytes into a caller buffer (up to 32 KiB).
+pub const SYS_DMESG: u64 = sys::DMESG;
+
+pub fn dmesg(buf: &mut [u8]) -> Result<usize> {
+    check(syscall(
+        SYS_DMESG,
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
+        0,
+        0,
+    ))
+    .map(|n| n as usize)
 }
 
 /// `SYS_TASK_LIST`: packed 32-byte task records into a caller buffer.

@@ -48,6 +48,7 @@ pub const SYS_GETRANDOM: u64 = 31;
 pub const SYS_TASK_LIST: u64 = 32;
 pub const SYS_WAIT: u64 = 33;
 pub const SYS_KILL: u64 = 34;
+pub const SYS_DMESG: u64 = 35;
 
 /// Bytes in one `SYS_TASK_LIST` record.
 pub const TASK_INFO_BYTES: usize = 32;
@@ -793,6 +794,29 @@ fn sys_getrandom(ptr: u64, len: u64) -> i64 {
     }
 }
 
+/// Snapshot the log before touching any user memory, then copy it out in
+/// chunks accepted by the existing user-memory helper.
+#[inline(never)]
+fn sys_dmesg(ptr: u64, len: u64) -> i64 {
+    if len == 0 {
+        return 0;
+    }
+    if len > crate::klog::CAPACITY as u64 {
+        return EINVAL;
+    }
+    if !ptr.checked_add(len).is_some_and(|end| end <= USER_TOP) {
+        return EFAULT;
+    }
+    let mut snapshot = [0u8; crate::klog::CAPACITY];
+    let count = crate::klog::read_tail(&mut snapshot[..len as usize]);
+    for (i, chunk) in snapshot[..count].chunks(MAX_LOG as usize).enumerate() {
+        if let Err(e) = copy_to_user(ptr + i as u64 * MAX_LOG, chunk) {
+            return e;
+        }
+    }
+    count as i64
+}
+
 /// Wait for a task to finish and collect its exit code.
 ///
 /// `flags & 1` is `WNOHANG`: return `EAGAIN` at once when the task is still
@@ -911,6 +935,7 @@ pub extern "C" fn dispatch(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64 {
         SYS_TASK_LIST => sys_task_list(a0, a1),
         SYS_WAIT => sys_wait(a0, a1, a2),
         SYS_KILL => sys_kill(a0, a1, a2),
+        SYS_DMESG => sys_dmesg(a0, a1),
         _ => {
             let name = sched::with_current(|t| t.name);
             klog!("sys", "task '{}' invoked unknown syscall {}", name, nr);

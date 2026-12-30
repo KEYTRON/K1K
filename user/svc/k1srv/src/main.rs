@@ -24,6 +24,7 @@ enum Route {
     Status,
     K1fs,
     Metrics,
+    Dmesg,
     NotFound,
 }
 
@@ -164,6 +165,25 @@ fn serve_connection(link: &mut NetClient, sock: u64, fs: &mut Option<FileClient>
                 String::from("telemetry unavailable\n"),
             ),
         },
+        Route::Dmesg => {
+            let mut buf = [0u8; 4096];
+            match k1k_rt::dmesg(&mut buf) {
+                Ok(n) => {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        n
+                    );
+                    if send_all(link, sock, header.as_bytes()) {
+                        send_all(link, sock, &buf[..n]);
+                    }
+                    return;
+                }
+                Err(_) => (
+                    "503 Service Unavailable",
+                    String::from("dmesg unavailable\n"),
+                ),
+            }
+        }
         Route::NotFound => ("404 Not Found", String::from("404 Not Found\n")),
     };
     let header = format!(
@@ -218,6 +238,7 @@ fn route(request: &[u8]) -> Route {
         Some("/") | Some("/status") => Route::Status,
         Some("/k1fs") => Route::K1fs,
         Some("/metrics") => Route::Metrics,
+        Some("/dmesg") => Route::Dmesg,
         _ => Route::NotFound,
     }
 }

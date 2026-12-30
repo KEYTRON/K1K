@@ -74,6 +74,16 @@ while time.monotonic() < deadline:
         if (type(metrics["k1fs_blocks_free"]) is not int
                 or not 0 <= metrics["k1fs_blocks_free"] <= metrics["k1fs_blocks_total"]):
             raise OSError("invalid free block count")
+        dmesg = subprocess.check_output([
+            "curl", "--fail", "--silent", "--show-error", "--max-time", "0.5",
+            "--write-out", "\n%{http_code}",
+            f"http://127.0.0.1:{port}/dmesg",
+        ])
+        log, _, code = dmesg.rpartition(b"\n")
+        if code != b"200" or b"[" not in log or not any(
+            marker in log for marker in (b"k1k]", b"smp]", b"sched]", b"pmm]")
+        ):
+            raise OSError("unexpected /dmesg response")
         check_udp()
         (build / "k1srv-probe.ok").write_text("ok\n")
         sys.exit(0)
