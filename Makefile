@@ -175,6 +175,8 @@ test-libc:
 	$(BUILD)/libc/socket-mmap-test
 	cc -O1 -Wall -Wextra -idirafter libc/include -o $(BUILD)/libc/argv-test libc/tests/argv-test.c
 	$(BUILD)/libc/argv-test
+	cc -O1 -Wall -Wextra -idirafter libc/include -o $(BUILD)/libc/proc-test libc/tests/proc-test.c
+	$(BUILD)/libc/proc-test
 
 # FAT disk image: /SVC holds the service images and the manifest that says
 # which of them to start, with what capabilities. WARP stages /SVC: each service is
@@ -228,7 +230,7 @@ test-fat: $(DISK) $(FAT_TEST)
 # Like test-fat, this never touches $(DISK): the FAT compatibility volume
 # the guest boots from stays byte-identical.
 K1FS_TEST = $(BUILD)/k1fs-test
-$(K1FS_TEST): tools/k1fs-test.rs user/svc/fs/src/k1fs.rs user/svc/fs/src/fat.rs
+$(K1FS_TEST): tools/k1fs-test.rs user/svc/fs/src/k1fs.rs user/svc/fs/src/k1fs_crypt.rs user/svc/fs/src/fat.rs
 	@mkdir -p $(BUILD)
 	rustc --edition=2024 -O $< -o $@
 
@@ -237,7 +239,7 @@ test-k1fs: $(K1FS_TEST)
 	$(K1FS_TEST) $(BUILD)/k1fs-test.img
 
 MKFS_K1FS = $(BUILD)/mkfs-k1fs
-$(MKFS_K1FS): tools/mkfs-k1fs.rs user/svc/fs/src/k1fs.rs user/svc/fs/src/fat.rs
+$(MKFS_K1FS): tools/mkfs-k1fs.rs user/svc/fs/src/k1fs.rs user/svc/fs/src/k1fs_crypt.rs user/svc/fs/src/fat.rs
 	@mkdir -p $(BUILD)
 	rustc --edition=2024 -O $< -o $@
 
@@ -322,6 +324,7 @@ test: test-iso $(DISK) $(K1FS_DISK) test-fat test-k1fs
 		&& grep -q 'chello: posix/env/clock: ok' $(BUILD)/serial.log \
 		&& grep -q 'chello: mmap/large-malloc: ok' $(BUILD)/serial.log \
 		&& grep -q 'chello: getpid: ok' $(BUILD)/serial.log \
+		&& grep -q 'chello: proc-api: ok' $(BUILD)/serial.log \
 		&& grep -q 'chello: done' $(BUILD)/serial.log \
 		&& grep -q "started 'hello' from /SVC/HELLO.ELF" $(BUILD)/serial.log \
 		&& grep -q "started 'flaky' from /SVC/FLAKY.EOF" $(BUILD)/serial.log \
