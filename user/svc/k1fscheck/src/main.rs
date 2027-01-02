@@ -95,11 +95,113 @@ fn activate(fs: &FileClient, ver: &str) {
         .unwrap_or_else(|_| fail("atomic activation"));
 }
 
+fn crypt_wire_check(ep: k1k_rt::Cap) {
+    use k1k_rt::fsproto::*;
+    use k1k_rt::{cap_drop, ep_create, mem_create, mem_map, recv, rights, send, send_cap};
+    let cap = mem_create(1).unwrap_or_else(|_| fail("crypt wire buffer"));
+    let base = mem_map(cap, true).unwrap_or_else(|_| fail("crypt wire map"));
+    let reply = ep_create().unwrap_or_else(|_| fail("crypt wire reply"));
+    send_cap(
+        ep,
+        cap,
+        rights::MAP_READ | rights::MAP_WRITE,
+        REGISTER_BUF | (1 << 32),
+    )
+    .unwrap_or_else(|_| fail("crypt wire register"));
+    send_cap(ep, reply, rights::SEND, CONNECT).unwrap_or_else(|_| fail("crypt wire connect"));
+    let buf = unsafe { core::slice::from_raw_parts_mut(base, 4096) };
+    let request = |op| {
+        send(ep, op, 8, 0).unwrap_or_else(|_| fail("crypt wire send"));
+        recv(reply)
+            .unwrap_or_else(|_| fail("crypt wire receive"))
+            .words
+    };
+    for op in [
+        OPEN,
+        READ,
+        CREATE_ROOT,
+        CREATE,
+        LIST,
+        LIST2,
+        MKDIR,
+        UNLINK,
+        RENAME,
+        RMDIR,
+        STAT,
+        OP_STATFS,
+    ] {
+        if request(op)[0] != STATUS_LOCKED {
+            fail("crypt wire locked status");
+        }
+    }
+    buf[..8].copy_from_slice(&5u64.to_le_bytes());
+    buf[DATA_OFF..DATA_OFF + 5].copy_from_slice(b"wrong");
+    if request(CRYPT_UNLOCK)[0] != EACCES || buf[DATA_OFF..DATA_OFF + 5] != [0; 5] {
+        fail("crypt wire wrong passphrase wipe");
+    }
+    send(ep, BYE, 0, 0).unwrap_or_else(|_| fail("crypt wire disconnect"));
+    let _ = cap_drop(reply);
+    let _ = cap_drop(cap);
+}
+
+// Activated only by the dedicated encrypted-volume test manifest.
+fn crypt_check(fs: &FileClient) -> ! {
+    use k1k_rt::fsproto::*;
+    let path = "/crypt-lifecycle.bin";
+    let password = b"k1fs-test-passphrase";
+    if fs.crypt_status() != Ok((CRYPT_LOCKED, 1))
+        || fs.open(README).is_ok()
+        || fs.create(path, b"x", false) != Err(STATUS_LOCKED)
+        || fs.mkdir("/locked") != Err(STATUS_LOCKED)
+        || fs.list_utf8("/") != Err(STATUS_LOCKED)
+        || fs.unlink(path) != Err(STATUS_LOCKED)
+        || fs.rename(path, "/other") != Err(STATUS_LOCKED)
+        || fs.rmdir("/locked") != Err(STATUS_LOCKED)
+        || fs.stat(README).is_ok()
+    {
+        fail("locked volume gate");
+    }
+    if fs.crypt_unlock(b"wrong") != Err(EACCES) || fs.crypt_status() != Ok((CRYPT_LOCKED, 1)) {
+        fail("wrong passphrase");
+    }
+    fs.crypt_unlock(password)
+        .unwrap_or_else(|_| fail("crypt unlock"));
+    if fs.crypt_status() != Ok((CRYPT_UNLOCKED, 1)) {
+        fail("unlocked status");
+    }
+    let payload = vec![0x5a; PAYLOAD_LEN];
+    fs.create(path, &payload, true)
+        .unwrap_or_else(|_| fail("crypt create"));
+    if read_all(fs, path) != payload {
+        fail("crypt read");
+    }
+    let file = fs.open(path).unwrap_or_else(|_| fail("crypt open"));
+    fs.crypt_lock().unwrap_or_else(|_| fail("crypt lock"));
+    if fs.crypt_status() != Ok((CRYPT_LOCKED, 1)) || fs.read(file, 0, &mut [0; 1]).is_ok() {
+        fail("crypt locked read");
+    }
+    fs.crypt_unlock(password)
+        .unwrap_or_else(|_| fail("crypt re-unlock"));
+    if fs.read(file, 0, &mut [0; 1]).is_ok() || read_all(fs, path) != payload {
+        fail("crypt remount or stale handle");
+    }
+    fs.crypt_lock().unwrap_or_else(|_| fail("crypt final lock"));
+    log!("k1fscheck: encrypted lifecycle: ok");
+    exit(0)
+}
+
 fn main() -> ! {
     let Some(ep) = granted("k1fs") else {
         fail("no k1fs capability");
     };
+    if k1k_rt::arg("name") == Some("k1fscryptcheck") {
+        crypt_wire_check(ep);
+    }
     let fs = FileClient::new(ep, 16).unwrap_or_else(|_| fail("cannot connect to k1fs"));
+
+    if k1k_rt::arg("name") == Some("k1fscryptcheck") {
+        crypt_check(&fs);
+    }
 
     // 1. Verify seed long-name file created on the host by mkfs-k1fs.
     let rf = fs

@@ -11,7 +11,7 @@
 //! The format does not provide external rollback protection.
 use super::{BLOCK, MIN_BLOCKS, crc32};
 use crate::fat::BlockDevice;
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 use core::sync::atomic::{Ordering, compiler_fence};
 
 fn wipe<T: Default>(data: &mut [T]) {
@@ -502,7 +502,7 @@ pub fn open(
     Ok(())
 }
 
-const MAGIC: &[u8; 8] = b"K1FSCR01";
+pub const MAGIC: &[u8; 8] = b"K1FSCR01";
 const SLOT_SIZE: usize = 96;
 const SLOTS: usize = 4;
 /// A passphrase-specific AEAD envelope for the volume DEK.
@@ -544,6 +544,24 @@ pub struct CryptHeader {
     raw: [u8; BLOCK],
 }
 impl CryptHeader {
+    pub fn active_slots(&self) -> u64 {
+        (0..SLOTS).filter(|&i| self.slot(i).active).count() as u64
+    }
+
+    pub fn read(dev: &mut impl BlockDevice) -> Result<Self, ()> {
+        let mut header = Self { raw: [0; BLOCK] };
+        dev.read(0, 8, &mut header.raw)?;
+        if &header.raw[..8] != MAGIC
+            || header.raw[8..24] != [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]
+            || crc32(&header.raw[..BLOCK - 4]) != u32le(&header.raw[BLOCK - 4..])
+            || header.blocks() < MIN_BLOCKS
+            || header.blocks() > u64::MAX / 16
+        {
+            return Err(());
+        }
+        Ok(header)
+    }
+
     fn blocks(&self) -> u64 {
         u64le(&self.raw[40..])
     }
@@ -591,7 +609,8 @@ impl CryptHeader {
 pub struct CryptDisk<D: BlockDevice> {
     dev: D,
     header: CryptHeader,
-    dek: Secret<32>,
+    dek: Box<Secret<32>>,
+    rng: Option<fn(&mut [u8]) -> Result<(), ()>>,
 }
 impl<D: BlockDevice> CryptDisk<D> {
     pub fn format(
@@ -606,7 +625,7 @@ impl<D: BlockDevice> CryptDisk<D> {
         if blocks < MIN_BLOCKS || physical_blocks > u64::MAX / 8 {
             return Err(());
         }
-        let dek = Secret(seed[..32].try_into().unwrap());
+        let dek = Box::new(Secret(seed[..32].try_into().unwrap()));
         let mut header = CryptHeader { raw: [0; BLOCK] };
         header.raw[..8].copy_from_slice(MAGIC);
         for i in 0..3 {
@@ -621,26 +640,36 @@ impl<D: BlockDevice> CryptDisk<D> {
         }
         dev.flush()?;
         header.persist(&mut dev)?;
-        Ok(Self { dev, header, dek })
+        Ok(Self {
+            dev,
+            header,
+            dek,
+            rng: None,
+        })
     }
-    pub fn unlock(mut dev: D, password: &[u8]) -> Result<Self, ()> {
-        let mut header = CryptHeader { raw: [0; BLOCK] };
-        dev.read(0, 8, &mut header.raw)?;
-        if &header.raw[..8] != MAGIC
-            || header.raw[8..24] != [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]
-            || crc32(&header.raw[..BLOCK - 4]) != u32le(&header.raw[BLOCK - 4..])
-            || header.blocks() < MIN_BLOCKS
-            || header.blocks() > u64::MAX / 16
-        {
-            return Err(());
-        }
+    pub fn unlock(dev: D, password: &[u8]) -> Result<Self, ()> {
+        Self::unlock_recover(dev, password, None).map_err(|_| ())
+    }
+
+    /// Retain the block device on failure so a locked service can retry.
+    pub fn unlock_recover(
+        mut dev: D,
+        password: &[u8],
+        rng: Option<fn(&mut [u8]) -> Result<(), ()>>,
+    ) -> Result<Self, D> {
+        let Ok(header) = CryptHeader::read(&mut dev) else {
+            return Err(dev);
+        };
         for i in 0..SLOTS {
             let slot = header.slot(i);
             if !slot.active {
                 continue;
             }
-            let kek = Secret(argon2id(password, &slot.salt, slot.params, &[], &[])?);
-            let mut dek = Secret(slot.wrapped);
+            let Ok(key) = argon2id(password, &slot.salt, slot.params, &[], &[]) else {
+                continue;
+            };
+            let kek = Secret(key);
+            let mut dek = Box::new(Secret(slot.wrapped));
             if open(
                 &kek.0,
                 &slot.nonce,
@@ -650,16 +679,33 @@ impl<D: BlockDevice> CryptDisk<D> {
             )
             .is_ok()
             {
-                return Ok(Self { dev, header, dek });
+                return Ok(Self {
+                    dev,
+                    header,
+                    dek,
+                    rng,
+                });
             }
         }
-        Err(())
+        Err(dev)
+    }
+    pub fn active_slots(&self) -> u64 {
+        self.header.active_slots()
     }
     pub fn blocks(&self) -> u64 {
         self.header.blocks()
     }
-    pub fn lock(self) -> D {
-        drop(self.dek);
+    pub fn lock(mut self) -> D {
+        // The boxed DEK has a stable address across volume state changes.
+        wipe(&mut self.dek.0);
+        // Host lifecycle tests enable debug assertions and inspect the key
+        // while its allocation is still live.
+        debug_assert!(
+            self.dek
+                .0
+                .iter()
+                .all(|byte| unsafe { core::ptr::read_volatile(byte) == 0 })
+        );
         self.dev
     }
     pub fn add_passphrase(
@@ -737,7 +783,18 @@ impl<D: BlockDevice> CryptDisk<D> {
         } else if u64le(&m[off..]) != block || u32le(&m[off + 8..]) != previous {
             return Err(());
         }
-        let epoch = previous.checked_add(1).ok_or(())?;
+        // For a never-written block, ring-3 callers can seed its epoch with
+        // kernel entropy. Subsequent writes must monotonically advance the
+        // persisted epoch; random replacement could reuse a nonce.
+        let epoch = if previous == 0
+            && let Some(rng) = self.rng
+        {
+            let mut random = [0; 4];
+            rng(&mut random)?;
+            (u32::from_le_bytes(random) & 0x7fff_ffff) + 1
+        } else {
+            previous.checked_add(1).ok_or(())?
+        };
         let mut nonce = [0; 12];
         nonce[..8].copy_from_slice(&block.to_le_bytes());
         nonce[8..].copy_from_slice(&epoch.to_le_bytes());

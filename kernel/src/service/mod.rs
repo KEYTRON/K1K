@@ -424,9 +424,15 @@ pub fn spawn(idx: usize) -> Option<sched::task::TaskId> {
     // The service heap its runtime allocates from, and the page that tells it
     // where that heap is. Both belong to the address space, so a restart gets
     // a fresh, zeroed heap.
+    // Argon2id default key slots require 64 MiB of working memory.
+    let heap_pages = if name == "k1fs" {
+        72 * 256
+    } else {
+        USER_HEAP_PAGES
+    };
     asp.map_user_range(
         VirtAddr::new(USER_HEAP_BASE),
-        USER_HEAP_PAGES,
+        heap_pages,
         Flags::WRITABLE | Flags::NO_EXECUTE,
     )
     .ok()?;
@@ -436,7 +442,7 @@ pub fn spawn(idx: usize) -> Option<sched::task::TaskId> {
         Flags::WRITABLE | Flags::NO_EXECUTE,
     )
     .ok()?;
-    write_boot_info(&mut asp, id, name, args)?;
+    write_boot_info(&mut asp, id, name, args, heap_pages)?;
 
     let mut t: Box<Task> = Task::new_kernel(id, name, user_task_entry, 0);
     t.addr_space = Some(asp);
@@ -463,6 +469,7 @@ fn write_boot_info(
     task: sched::task::TaskId,
     name: &str,
     args: &[u8],
+    heap_pages: usize,
 ) -> Option<()> {
     let n = args.len().min(MAX_BOOT_ARGS);
     let head = core::mem::size_of::<BootInfo>();
@@ -473,7 +480,7 @@ fn write_boot_info(
         task_id: task,
         _pad: 0,
         heap_base: USER_HEAP_BASE,
-        heap_size: (USER_HEAP_PAGES * 4096) as u64,
+        heap_size: (heap_pages * 4096) as u64,
         stack_top: USER_STACK_TOP,
         arg_len: n as u64,
     };

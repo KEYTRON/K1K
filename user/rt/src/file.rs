@@ -197,6 +197,41 @@ impl FileClient {
         }
     }
 
+    /// Return (volume state, active key slots).
+    pub fn crypt_status(&self) -> core::result::Result<(u64, u64), u64> {
+        let r = self.request(CRYPT_STATUS, &[0], 0).map_err(|_| NOCONN)?;
+        if r[0] != OK {
+            return Err(r[0]);
+        }
+        Ok((r[1], r[2]))
+    }
+
+    /// Unlock using bytes copied into the shared buffer and wiped after reply.
+    /// The caller retains responsibility for its own passphrase storage.
+    pub fn crypt_unlock(&self, password: &[u8]) -> core::result::Result<(), u64> {
+        if password.len() > MAX_PASSPHRASE || password.len() > self.len - DATA_OFF {
+            return Err(INVAL);
+        }
+        let shared = unsafe { view(self.base, self.len) };
+        shared[DATA_OFF..DATA_OFF + password.len()].copy_from_slice(password);
+        let result = self.request(CRYPT_UNLOCK, &[password.len() as u64], 0);
+        let shared = unsafe { view(self.base, self.len) };
+        wipe_password(&mut shared[DATA_OFF..DATA_OFF + password.len()]);
+        let r = result.map_err(|_| NOCONN)?;
+        if r[0] != OK {
+            return Err(r[0]);
+        }
+        Ok(())
+    }
+
+    pub fn crypt_lock(&self) -> core::result::Result<(), u64> {
+        let r = self.request(CRYPT_LOCK, &[0], 0).map_err(|_| NOCONN)?;
+        if r[0] != OK {
+            return Err(r[0]);
+        }
+        Ok(())
+    }
+
     /// Report allocation geometry and current free blocks for the mounted volume.
     pub fn statfs(&mut self) -> core::result::Result<StatFs, i64> {
         let r = self

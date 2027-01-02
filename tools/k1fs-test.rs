@@ -9,6 +9,12 @@ mod fat;
 #[path = "../user/svc/fs/src/k1fs.rs"]
 mod k1fs;
 
+#[allow(dead_code)]
+#[path = "../user/rt/src/fsproto.rs"]
+mod fsproto;
+#[path = "../user/svc/fs/src/k1fs_volume.rs"]
+mod k1fs_volume;
+
 use std::env;
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -1082,6 +1088,7 @@ fn main() {
     );
 
     crypt_volume(&image, blocks);
+    volume_lifecycle(&image, blocks);
     println!("k1fs: all superblock, allocator, metadata and mutation checks passed");
 }
 
@@ -1386,4 +1393,109 @@ fn crypt_volume(image: &str, physical: u64) {
         ));
     }
     println!("k1fs-crypt: slots, mount, ciphertext, tamper, power cuts: ok ({writes} cuts)");
+}
+
+fn volume_lifecycle(image: &str, physical: u64) {
+    use fsproto::*;
+    use k1fs::crypt::{CryptDisk, KdfParams};
+    use k1fs_volume::K1fsVolume;
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static RNG_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    fn rng(bytes: &mut [u8]) -> Result<(), ()> {
+        RNG_CALLS.fetch_add(1, Ordering::Relaxed);
+        bytes.fill(42);
+        Ok(())
+    }
+
+    let fresh = || Disk(restore(image, &vec![0; physical as usize * BLOCK]));
+    let mut disk = fresh();
+    K1fs::mkfs(&mut disk, physical).unwrap();
+    let mut volume = K1fsVolume::detect(disk, physical).unwrap();
+    assert_eq!(volume.status(), (CRYPT_PLAIN, 0));
+    let (fs, dev) = volume.mounted().unwrap();
+    fs.create_file(dev, "/plain", b"plain data").unwrap();
+    assert_eq!(fs.lookup(dev, "/plain").unwrap().size, 10);
+    assert_eq!(volume.lock(), Err(INVAL));
+    let mut rejected = *b"unused";
+    assert_eq!(volume.unlock(&mut rejected, rng), Err(INVAL));
+    assert_eq!(rejected, [0; 6]);
+    drop(volume);
+
+    let password = b"volume lifecycle";
+    let mut disk = CryptDisk::format(
+        fresh(),
+        physical,
+        password,
+        &[31; 76],
+        KdfParams {
+            m_kib: 256,
+            t_cost: 2,
+            lanes: 1,
+        },
+    )
+    .unwrap();
+    let blocks = disk.blocks();
+    K1fs::mkfs(&mut disk, blocks).unwrap();
+    let mut disk = disk.lock();
+    assert!(disk.read_block(0).starts_with(k1fs::crypt::MAGIC));
+    let mut volume = K1fsVolume::detect(disk, physical).unwrap();
+    assert_eq!(volume.status(), (CRYPT_LOCKED, 1));
+    assert_eq!(volume.mounted().err(), Some(STATUS_LOCKED)); // read / create gate
+    let mut wrong = *b"wrong";
+    assert_eq!(volume.unlock(&mut wrong, rng), Err(EACCES));
+    assert_eq!(wrong, [0; 5]);
+    assert_eq!(volume.status(), (CRYPT_LOCKED, 1));
+    assert_eq!(volume.mounted().err(), Some(STATUS_LOCKED));
+    let mut pass = *password;
+    volume.unlock(&mut pass, rng).unwrap();
+    assert_eq!(pass, [0; 16]);
+    assert_eq!(volume.status(), (CRYPT_UNLOCKED, 1));
+    let payload = vec![0x7d; 9000];
+    let (fs, dev) = volume.mounted().unwrap();
+    let generation = fs.sb.generation;
+    fs.create_file(dev, "/secret", &payload).unwrap();
+    assert!(fs.sb.generation > generation);
+    assert!(RNG_CALLS.load(Ordering::Relaxed) > 0);
+    let inode = fs.lookup(dev, "/secret").unwrap();
+    let mut out = vec![0; payload.len()];
+    assert_eq!(
+        fs.read_file(dev, &inode, 0, &mut out).unwrap(),
+        payload.len()
+    );
+    assert_eq!(out, payload);
+    volume.lock().unwrap();
+    assert_eq!(volume.status(), (CRYPT_LOCKED, 1));
+    assert_eq!(volume.mounted().err(), Some(STATUS_LOCKED));
+    volume.lock().unwrap();
+    let mut pass = *password;
+    volume.unlock(&mut pass, rng).unwrap();
+    assert_eq!(pass, [0; 16]);
+    let (fs, dev) = volume.mounted().unwrap();
+    let inode = fs.lookup(dev, "/secret").unwrap();
+    out.fill(0);
+    assert_eq!(
+        fs.read_file(dev, &inode, 0, &mut out).unwrap(),
+        payload.len()
+    );
+    assert_eq!(out, payload);
+    volume.lock().unwrap();
+    drop(volume);
+
+    // A recognized but invalid encrypted header remains locked. A retry
+    // must not fall through to plain K1FS or drop the underlying device.
+    let mut disk = fresh();
+    let mut raw = [0; BLOCK];
+    raw[..4].copy_from_slice(b"K1CR");
+    disk.write_block(0, &raw);
+    let mut volume = K1fsVolume::detect(disk, physical).unwrap();
+    assert_eq!(volume.status(), (CRYPT_LOCKED, 0));
+    let mut pass = *password;
+    assert_eq!(volume.unlock(&mut pass, rng), Err(EACCES));
+    assert_eq!(pass, [0; 16]);
+    assert_eq!(volume.mounted().err(), Some(STATUS_LOCKED));
+    println!(
+        "k1fs-volume: plain, locked, wrong password, unlock, commit, lock, DEK wipe, remount: ok"
+    );
 }

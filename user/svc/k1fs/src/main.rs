@@ -22,7 +22,11 @@ mod fat {
 mod k1fs;
 
 use fat::BlockDevice;
-use k1fs::{BLOCK, Inode, K1fs, K1fsErr, ROOT_NONE};
+use k1fs::{BLOCK, Inode, K1fs, K1fsErr};
+use k1k_rt::fsproto;
+#[path = "../../fs/src/k1fs_volume.rs"]
+mod k1fs_volume;
+use k1fs_volume::K1fsVolume;
 use k1k_rt::fsproto::*;
 use k1k_rt::server::Server;
 use k1k_rt::{
@@ -103,6 +107,13 @@ impl BlockDevice for Blk {
     }
 }
 
+fn random_bytes(bytes: &mut [u8]) -> Result<(), ()> {
+    match k1k_rt::getrandom(bytes) {
+        Ok(n) if n == bytes.len() => Ok(()),
+        _ => Err(()),
+    }
+}
+
 fn fail(msg: &str) -> ! {
     log!("{}", msg);
     exit(2)
@@ -155,26 +166,21 @@ fn main() -> ! {
         .geometry()
         .unwrap_or_else(|_| fail("blk geometry query failed"));
     let device_blocks = (sectors.saturating_mul(sector_bytes)) / BLOCK as u64;
-    let mut fs = match K1fs::mount(&mut dev, device_blocks) {
-        Ok(f) => f,
-        Err(e) => {
-            log!("mount failed ({:?}) on {} blocks", e, device_blocks);
-            exit(2);
-        }
-    };
-    if fs.sb.root_block == ROOT_NONE {
-        if let Err(e) = fs.init_root(&mut dev) {
-            log!("init_root failed: {:?}", e);
-            exit(2);
-        }
+    let mut volume = K1fsVolume::detect(dev, device_blocks).unwrap_or_else(|e| {
+        log!("mount failed ({:?}) on {} blocks", e, device_blocks);
+        exit(2);
+    });
+    if let Ok((fs, _)) = volume.mounted() {
+        log!(
+            "mounted K1FS slot {} gen {} ({} blocks, {} free)",
+            fs.slot as char,
+            fs.sb.generation,
+            fs.sb.total_blocks,
+            fs.free_count()
+        );
+    } else {
+        log!("K1FS encrypted volume locked");
     }
-    log!(
-        "mounted K1FS slot {} gen {} ({} blocks, {} free)",
-        fs.slot as char,
-        fs.sb.generation,
-        fs.sb.total_blocks,
-        fs.free_count()
-    );
 
     let mut srv = Server::new(SERVE);
     let mut open: [Option<Inode>; MAX_OPEN] = [const { None }; MAX_OPEN];
@@ -189,7 +195,7 @@ fn main() -> ! {
             log!("lost client endpoint; exiting for restart");
             exit(3);
         };
-        let r = dispatch(&mut srv, &mut fs, &mut dev, &mut open, &req);
+        let r = dispatch(&mut srv, &mut volume, &mut open, &req);
         if srv.reply(&req, r.0, r.1, r.2).is_err() {
             log!("cannot reply to task {}", req.client);
         }
@@ -198,12 +204,11 @@ fn main() -> ! {
 
 fn dispatch(
     srv: &mut Server,
-    fs: &mut K1fs,
-    dev: &mut Blk,
+    volume: &mut K1fsVolume<Blk>,
     open: &mut [Option<Inode>; MAX_OPEN],
     req: &k1k_rt::server::Request,
 ) -> Reply {
-    if req.req_len == 0 || req.req_len > REQ_MAX as u64 {
+    if req.op != CRYPT_UNLOCK && (req.req_len == 0 || req.req_len > REQ_MAX as u64) {
         return (INVAL, 0, 0);
     }
     let Some((ptr, len)) = srv.client_buffer(req.client) else {
@@ -212,6 +217,48 @@ fn dispatch(
     if len < DATA_OFF {
         return (NOSPC, 0, 0);
     }
+    match req.op {
+        CRYPT_STATUS => {
+            let (state, slots) = volume.status();
+            return (OK, state, slots);
+        }
+        CRYPT_UNLOCK => {
+            // Only the first page is guaranteed to be mapped. Do not form
+            // a larger slice from the client's claimed registration size.
+            let payload = unsafe { core::slice::from_raw_parts_mut(ptr, len.min(4096)) };
+            let pass_len = req_u64(payload, 0);
+            if req.req_len != 8 || pass_len > MAX_PASSPHRASE as u64 {
+                wipe_password(&mut payload[DATA_OFF..]);
+                return (INVAL, 0, 0);
+            }
+            let Some(password) = req_mut(payload, DATA_OFF as u64, pass_len) else {
+                wipe_password(&mut payload[DATA_OFF..]);
+                return (INVAL, 0, 0);
+            };
+            return match volume.unlock(password, random_bytes) {
+                Ok(()) => (OK, 0, 0),
+                Err(status) => (status, 0, 0),
+            };
+        }
+        CRYPT_LOCK => {
+            return match volume.lock() {
+                Ok(()) => {
+                    for mut inode in open.iter_mut().filter_map(Option::take) {
+                        wipe_password(&mut inode.inline);
+                    }
+                    (OK, 0, 0)
+                }
+                Err(status) => (status, 0, 0),
+            };
+        }
+        OPEN | READ | STAT | OP_STATFS | LIST | LIST2 | CLOSE | CREATE_ROOT | CREATE | MKDIR
+        | UNLINK | RENAME | RMDIR => {}
+        _ => return (INVAL, 0, 0),
+    }
+    let (fs, dev) = match volume.mounted() {
+        Ok(mounted) => mounted,
+        Err(status) => return (status, 0, 0),
+    };
     let buf: &mut [u8] = unsafe { core::slice::from_raw_parts_mut(ptr, len) };
 
     match req.op {
@@ -240,7 +287,7 @@ fn dispatch(
 
 fn op_open(
     fs: &mut K1fs,
-    dev: &mut Blk,
+    dev: &mut impl BlockDevice,
     open: &mut [Option<Inode>; MAX_OPEN],
     buf: &[u8],
 ) -> Reply {
@@ -266,7 +313,7 @@ fn op_open(
 
 fn op_read(
     fs: &mut K1fs,
-    dev: &mut Blk,
+    dev: &mut impl BlockDevice,
     open: &[Option<Inode>; MAX_OPEN],
     buf: &mut [u8],
 ) -> Reply {
@@ -292,7 +339,7 @@ fn op_read(
     }
 }
 
-fn op_stat(fs: &mut K1fs, dev: &mut Blk, buf: &[u8]) -> Reply {
+fn op_stat(fs: &mut K1fs, dev: &mut impl BlockDevice, buf: &[u8]) -> Reply {
     let path = match take_path(buf) {
         Ok(p) => p,
         Err(e) => return (e, 0, 0),
@@ -307,7 +354,7 @@ fn op_stat(fs: &mut K1fs, dev: &mut Blk, buf: &[u8]) -> Reply {
     }
 }
 
-fn op_list(fs: &mut K1fs, dev: &mut Blk, buf: &mut [u8]) -> Reply {
+fn op_list(fs: &mut K1fs, dev: &mut impl BlockDevice, buf: &mut [u8]) -> Reply {
     let path = match take_path(buf) {
         Ok(p) => p,
         Err(e) => return (e, 0, 0),
@@ -354,7 +401,7 @@ fn op_list(fs: &mut K1fs, dev: &mut Blk, buf: &mut [u8]) -> Reply {
     (OK, count, 0)
 }
 
-fn op_list2(fs: &mut K1fs, dev: &mut Blk, buf: &mut [u8]) -> Reply {
+fn op_list2(fs: &mut K1fs, dev: &mut impl BlockDevice, buf: &mut [u8]) -> Reply {
     let path = match take_path(buf) {
         Ok(p) => p,
         Err(e) => return (e, 0, 0),
@@ -409,7 +456,7 @@ fn op_close(open: &mut [Option<Inode>; MAX_OPEN], buf: &[u8]) -> Reply {
     }
 }
 
-fn op_create_root(fs: &mut K1fs, dev: &mut Blk, buf: &[u8]) -> Reply {
+fn op_create_root(fs: &mut K1fs, dev: &mut impl BlockDevice, buf: &[u8]) -> Reply {
     let path = match take_path(buf) {
         Ok(p) => p,
         Err(e) => return (e, 0, 0),
@@ -429,7 +476,7 @@ fn op_create_root(fs: &mut K1fs, dev: &mut Blk, buf: &[u8]) -> Reply {
     }
 }
 
-fn op_create(fs: &mut K1fs, dev: &mut Blk, buf: &[u8]) -> Reply {
+fn op_create(fs: &mut K1fs, dev: &mut impl BlockDevice, buf: &[u8]) -> Reply {
     let path = match take_path(buf) {
         Ok(p) => p,
         Err(e) => return (e, 0, 0),
@@ -444,7 +491,7 @@ fn op_create(fs: &mut K1fs, dev: &mut Blk, buf: &[u8]) -> Reply {
     }
 }
 
-fn op_mkdir(fs: &mut K1fs, dev: &mut Blk, buf: &[u8]) -> Reply {
+fn op_mkdir(fs: &mut K1fs, dev: &mut impl BlockDevice, buf: &[u8]) -> Reply {
     let path = match take_path(buf) {
         Ok(p) => p,
         Err(e) => return (e, 0, 0),
@@ -455,7 +502,7 @@ fn op_mkdir(fs: &mut K1fs, dev: &mut Blk, buf: &[u8]) -> Reply {
     }
 }
 
-fn op_unlink(fs: &mut K1fs, dev: &mut Blk, buf: &[u8]) -> Reply {
+fn op_unlink(fs: &mut K1fs, dev: &mut impl BlockDevice, buf: &[u8]) -> Reply {
     let path = match take_path(buf) {
         Ok(p) => p,
         Err(e) => return (e, 0, 0),
@@ -466,7 +513,7 @@ fn op_unlink(fs: &mut K1fs, dev: &mut Blk, buf: &[u8]) -> Reply {
     }
 }
 
-fn op_rename(fs: &mut K1fs, dev: &mut Blk, buf: &[u8]) -> Reply {
+fn op_rename(fs: &mut K1fs, dev: &mut impl BlockDevice, buf: &[u8]) -> Reply {
     let old = match take_path(buf) {
         Ok(p) => p,
         Err(e) => return (e, 0, 0),
@@ -483,7 +530,7 @@ fn op_rename(fs: &mut K1fs, dev: &mut Blk, buf: &[u8]) -> Reply {
     }
 }
 
-fn op_rmdir(fs: &mut K1fs, dev: &mut Blk, buf: &[u8]) -> Reply {
+fn op_rmdir(fs: &mut K1fs, dev: &mut impl BlockDevice, buf: &[u8]) -> Reply {
     let path = match take_path(buf) {
         Ok(p) => p,
         Err(e) => return (e, 0, 0),

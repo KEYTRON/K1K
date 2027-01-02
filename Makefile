@@ -41,7 +41,7 @@ else
   KERNEL_ELF = kernel/target/x86_64-unknown-none/debug/k1k
 endif
 
-.PHONY: libc bearssl test-libc test-fat test-k1fs all user kernel iso test-iso disk k1fs-disk run run-bios run-uefi test test-shell test-heap clean distclean limine fmt clippy
+.PHONY: libc bearssl test-libc test-fat test-k1fs test-k1fs-crypt all user kernel iso test-iso disk k1fs-disk run run-bios run-uefi test test-shell test-heap clean distclean limine fmt clippy
 
 all: iso
 
@@ -234,9 +234,9 @@ test-fat: $(DISK) $(FAT_TEST)
 # Like test-fat, this never touches $(DISK): the FAT compatibility volume
 # the guest boots from stays byte-identical.
 K1FS_TEST = $(BUILD)/k1fs-test
-$(K1FS_TEST): tools/k1fs-test.rs user/svc/fs/src/k1fs.rs user/svc/fs/src/k1fs_crypt.rs user/svc/fs/src/fat.rs
+$(K1FS_TEST): tools/k1fs-test.rs user/svc/fs/src/k1fs_volume.rs user/rt/src/fsproto.rs user/svc/fs/src/k1fs.rs user/svc/fs/src/k1fs_crypt.rs user/svc/fs/src/fat.rs
 	@mkdir -p $(BUILD)
-	rustc --edition=2024 -O $< -o $@
+	rustc --edition=2024 -O -C debug-assertions=yes $< -o $@
 
 test-k1fs: $(K1FS_TEST)
 	dd if=/dev/zero of=$(BUILD)/k1fs-test.img bs=1M count=4 status=none
@@ -246,6 +246,26 @@ MKFS_K1FS = $(BUILD)/mkfs-k1fs
 $(MKFS_K1FS): tools/mkfs-k1fs.rs user/svc/fs/src/k1fs.rs user/svc/fs/src/k1fs_crypt.rs user/svc/fs/src/fat.rs
 	@mkdir -p $(BUILD)
 	rustc --edition=2024 -O $< -o $@
+
+# Dedicated encrypted guest test; the ordinary disk and manifest stay intact.
+test-k1fs-crypt: iso $(DISK) $(MKFS_K1FS)
+	cp $(DISK) $(BUILD)/crypt-fat.img
+	printf 'k1fscryptcheck K1FSCHK.ELF k1fs,console\n' > $(BUILD)/crypt-manifest.txt
+	mcopy -o -i $(BUILD)/crypt-fat.img $(BUILD)/crypt-manifest.txt ::/SVC/MANIFEST.TXT
+	dd if=/dev/zero of=$(BUILD)/crypt-test.img bs=1M count=$(K1FS_MB) status=none
+	$(MKFS_K1FS) format-crypt $(BUILD)/crypt-test.img k1fs-test-passphrase
+	@rm -f $(BUILD)/crypt-serial.log
+	@qemu-system-x86_64 -M q35 -cdrom $(ISO) -boot d -display none -no-reboot \
+		-serial file:$(BUILD)/crypt-serial.log \
+		$(subst $(DISK),$(BUILD)/crypt-fat.img,$(QEMU_DISK)) \
+		$(subst $(K1FS_DISK),$(BUILD)/crypt-test.img,$(QEMU_K1FS)) \
+		$(QEMUFLAGS) & pid=$$!; \
+	trap 'kill $$pid 2>/dev/null || true; wait $$pid 2>/dev/null || true' EXIT; \
+	timeout 180 sh -c 'while kill -0 "$$1" 2>/dev/null; do \
+		grep -qs "k1fscheck: encrypted lifecycle: ok" "$$2" && exit 0; \
+		grep -qs "k1fscheck: FAIL" "$$2" && exit 1; sleep 1; done; exit 1' \
+		sh $$pid $(BUILD)/crypt-serial.log; status=$$?; cat $(BUILD)/crypt-serial.log; exit $$status
+	$(MKFS_K1FS) verify-crypt $(BUILD)/crypt-test.img k1fs-test-passphrase
 
 $(K1FS_DISK): $(MKFS_K1FS)
 	@mkdir -p $(BUILD)

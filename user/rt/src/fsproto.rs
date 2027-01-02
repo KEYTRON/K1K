@@ -74,6 +74,18 @@ pub const RMDIR: u64 = 15;
 
 /// Request block `[0]`; returns a 24-byte record at DATA_OFF.
 pub const OP_STATFS: u64 = 16;
+/// Request [0], returns (OK, state, active_slots).
+pub const CRYPT_STATUS: u64 = 17;
+/// Request [passphrase_len], bytes at DATA_OFF (wiped by server).
+/// Passphrases fit in the first mapped page (registration sizes are client claims).
+pub const CRYPT_UNLOCK: u64 = 18;
+pub const MAX_PASSPHRASE: usize = 4096 - DATA_OFF;
+/// Request [0], flush and lock the encrypted volume.
+pub const CRYPT_LOCK: u64 = 19;
+pub const CRYPT_PLAIN: u64 = 0;
+pub const CRYPT_LOCKED: u64 = 1;
+pub const CRYPT_UNLOCKED: u64 = 2;
+
 pub const FS_KIND_FAT16: u32 = 1;
 pub const FS_KIND_K1FS: u32 = 2;
 
@@ -126,6 +138,16 @@ pub const NOCONN: u64 = 9;
 pub const EXISTS: u64 = 10;
 /// `RMDIR` on a directory that still holds entries.
 pub const NOTEMPTY: u64 = 11;
+pub const STATUS_LOCKED: u64 = 12;
+pub const EACCES: u64 = 13;
+
+/// Clear sensitive shared data even when the compiler sees no later reads.
+pub fn wipe_password(bytes: &mut [u8]) {
+    for byte in bytes {
+        unsafe { core::ptr::write_volatile(byte, 0) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
 
 /// Fixed header bytes of one [`LIST2`] record before the UTF-8 name:
 /// `[name_len: u16, kind: u8 (1=file, 2=dir), flags: u8, rec_len: u32, size: u64]`.
@@ -201,6 +223,8 @@ pub fn status_name(code: u64) -> &'static str {
         NOCONN => "not connected",
         EXISTS => "already exists",
         NOTEMPTY => "directory not empty",
+        STATUS_LOCKED => "volume locked",
+        EACCES => "access denied",
         _ => "unknown status",
     }
 }
