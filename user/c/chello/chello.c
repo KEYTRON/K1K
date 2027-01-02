@@ -320,64 +320,72 @@ int main(int argc, char **argv) {
        canonical paths, stream position and pushback, formatted input and
        shell-style pattern matching. */
     int v5_ok = 1;
+    int v5_fail = 0;
     {
         char *end = NULL;
-        v5_ok = v5_ok && strtol("  -0x1f", &end, 0) == -31 && end && *end == '\0';
-        v5_ok = v5_ok && strtoul("017", &end, 0) == 15 && end && *end == '\0';
-        v5_ok = v5_ok && strtoll("-9223372036854775808", NULL, 10) == LLONG_MIN;
+        int t_num = strtol("  -0x1f", &end, 0) == -31 && end && *end == '\0';
+        t_num = t_num && strtoul("017", &end, 0) == 15 && end && *end == '\0';
+        t_num = t_num && strtoll("-9223372036854775808", NULL, 10) == LLONG_MIN;
         errno = 0;
-        v5_ok = v5_ok && strtoull("18446744073709551616", NULL, 10) == ULLONG_MAX && errno == ERANGE;
-        v5_ok = v5_ok && strtol("z", &end, 10) == 0 && end && *end == 'z';
+        t_num = t_num && strtoull("18446744073709551616", NULL, 10) == ULLONG_MAX && errno == ERANGE;
+        t_num = t_num && strtol("z", &end, 10) == 0 && end && *end == 'z';
+        if (!t_num) v5_fail |= 1;
 
         char resolved[256];
-        v5_ok = v5_ok && realpath("/README.TXT", resolved) != NULL
-                      && strcmp(resolved, "/README.TXT") == 0;
-        v5_ok = v5_ok && realpath("/SVC//./../README.TXT", resolved) != NULL
-                      && strcmp(resolved, "/README.TXT") == 0;
+        int t_rp = realpath("/README.TXT", resolved) != NULL
+                && strcmp(resolved, "/README.TXT") == 0;
+        t_rp = t_rp && realpath("/SVC//./../README.TXT", resolved) != NULL
+                    && strcmp(resolved, "/README.TXT") == 0;
         errno = 0;
-        v5_ok = v5_ok && realpath("/NO_SUCH_FILE", resolved) == NULL && errno == ENOENT;
+        t_rp = t_rp && realpath("/NO_SUCH_FILE", resolved) == NULL && errno == ENOENT;
+        if (!t_rp) v5_fail |= 2;
 
+        int t_st = 0;
         FILE *rf = fopen("/README.TXT", "r");
-        v5_ok = v5_ok && rf != NULL;
         if (rf) {
+            t_st = 1;
             int c = fgetc(rf);
-            v5_ok = v5_ok && c != EOF && ungetc(c, rf) == c && fgetc(rf) == c;
-            v5_ok = v5_ok && fseek(rf, 0, SEEK_SET) == 0 && ftell(rf) == 0;
-            v5_ok = v5_ok && fseek(rf, 4, SEEK_CUR) == 0 && ftell(rf) == 4;
-            v5_ok = v5_ok && fseek(rf, 0, SEEK_END) == 0 && ftell(rf) > 0;
+            t_st = t_st && c != EOF && ungetc(c, rf) == c && fgetc(rf) == c;
+            t_st = t_st && fseek(rf, 0, SEEK_SET) == 0 && ftell(rf) == 0;
+            t_st = t_st && fseek(rf, 4, SEEK_CUR) == 0 && ftell(rf) == 4;
+            t_st = t_st && fseek(rf, 0, SEEK_END) == 0 && ftell(rf) > 0;
             rewind(rf);
-            v5_ok = v5_ok && ftell(rf) == 0 && !feof(rf);
+            t_st = t_st && ftell(rf) == 0 && !feof(rf);
             clearerr(rf);
-            v5_ok = v5_ok && ferror(rf) == 0;
+            t_st = t_st && ferror(rf) == 0;
             fclose(rf);
         }
+        if (!t_st) v5_fail |= 4;
 
         int a = 0, b = 0, consumed = -1;
         char word[16];
-        v5_ok = v5_ok && sscanf("42 7", "%d %d", &a, &b) == 2 && a == 42 && b == 7;
-        v5_ok = v5_ok && sscanf("  0x1f rest", "%i %15s", &a, word) == 2
-                      && a == 31 && strcmp(word, "rest") == 0;
-        v5_ok = v5_ok && sscanf("abc", "%3s%n", word, &consumed) == 1
-                      && strcmp(word, "abc") == 0 && consumed == 3;
-        v5_ok = v5_ok && sscanf("x=7", "%*[a-z]=%d", &a) == 1 && a == 7;
-        v5_ok = v5_ok && sscanf("ab12", "%[a-z]%d", word, &a) == 2
-                      && strcmp(word, "ab") == 0 && a == 12;
+        int t_sc = sscanf("42 7", "%d %d", &a, &b) == 2 && a == 42 && b == 7;
+        t_sc = t_sc && sscanf("  0x1f rest", "%i %15s", &a, word) == 2
+                    && a == 31 && strcmp(word, "rest") == 0;
+        t_sc = t_sc && sscanf("abc", "%3s%n", word, &consumed) == 1
+                    && strcmp(word, "abc") == 0 && consumed == 3;
+        t_sc = t_sc && sscanf("x=7", "%*[a-z]=%d", &a) == 1 && a == 7;
+        t_sc = t_sc && sscanf("ab12", "%[a-z]%d", word, &a) == 2
+                    && strcmp(word, "ab") == 0 && a == 12;
+        if (!t_sc) v5_fail |= 8;
 
-        v5_ok = v5_ok && fnmatch("*.TXT", "README.TXT", 0) == 0
-                      && fnmatch("*.TXT", "README.MD", 0) == FNM_NOMATCH
-                      && fnmatch("a?c", "abc", 0) == 0
-                      && fnmatch("[A-Z]*", "README.TXT", 0) == 0
-                      && fnmatch("[!A-Z]*", "README.TXT", 0) == FNM_NOMATCH
-                      && fnmatch("a/b", "a/b", FNM_PATHNAME) == 0
-                      && fnmatch("a*b", "a/b", FNM_PATHNAME) == FNM_NOMATCH
-                      && fnmatch("a*b", "a/b", 0) == 0
-                      && fnmatch(".hidden", ".hidden", FNM_PERIOD) == 0
-                      && fnmatch("*", ".hidden", FNM_PERIOD) == FNM_NOMATCH;
+        int t_fn = fnmatch("*.TXT", "README.TXT", 0) == 0
+                && fnmatch("*.TXT", "README.MD", 0) == FNM_NOMATCH
+                && fnmatch("a?c", "abc", 0) == 0
+                && fnmatch("[A-Z]*", "README.TXT", 0) == 0
+                && fnmatch("[!A-Z]*", "README.TXT", 0) == FNM_NOMATCH
+                && fnmatch("a/b", "a/b", FNM_PATHNAME) == 0
+                && fnmatch("a*b", "a/b", FNM_PATHNAME) == FNM_NOMATCH
+                && fnmatch("a*b", "a/b", 0) == 0
+                && fnmatch(".hidden", ".hidden", FNM_PERIOD) == 0
+                && fnmatch("*", ".hidden", FNM_PERIOD) == FNM_NOMATCH;
+        if (!t_fn) v5_fail |= 16;
+        v5_ok = (v5_fail == 0);
     }
     if (v5_ok) {
         printf("chello: posix-v5: ok\n");
     } else {
-        printf("chello: posix-v5: FAILED\n");
+        printf("chello: posix-v5: FAILED (mask=0x%x)\n", v5_fail);
         return 1;
     }
 

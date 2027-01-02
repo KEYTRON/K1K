@@ -66,8 +66,8 @@ unsigned long long strtoull(const char *s, char **end, int base)
 {
     int negative = 0, any = 0, over = 0, b = base;
     unsigned long long v = 0;
-    const char *stop = strtol_digits(strtol_prefix(s, base, &negative, &b), b,
-                                     ULLONG_MAX, &v, &any, &over);
+    const char *start = strtol_prefix(s, base, &negative, &b);
+    const char *stop = strtol_digits(start, b, ULLONG_MAX, &v, &any, &over);
     if (end) *end = (char *)(any ? stop : s);
     if (over) {
         errno = ERANGE;

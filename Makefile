@@ -353,6 +353,7 @@ test: test-iso $(DISK) $(K1FS_DISK) test-fat test-k1fs
 		&& grep -q 'chello: proc-api: ok' $(BUILD)/serial.log \
 		&& grep -q 'chello: posix-dir-cwd: ok' $(BUILD)/serial.log \
 		&& grep -q 'chello: posix-v4: ok' $(BUILD)/serial.log \
+		&& grep -q 'chello: posix-v5: ok' $(BUILD)/serial.log \
 		&& grep -q 'chello: done' $(BUILD)/serial.log \
 		&& grep -q "started 'hello' from /SVC/HELLO.ELF" $(BUILD)/serial.log \
 		&& grep -q "started 'flaky' from /SVC/FLAKY.EOF" $(BUILD)/serial.log \
