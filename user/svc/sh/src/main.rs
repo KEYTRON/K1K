@@ -16,7 +16,7 @@ extern crate alloc;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 
 use k1k_rt::file::{FileClient, Utf8DirEntry};
 use k1k_rt::fsproto::{self, MAX_PATH};
@@ -45,6 +45,12 @@ struct Term {
     /// Where output goes while a redirected command runs: `Some` collects
     /// the text in memory, `None` writes it straight to the console.
     capture: RefCell<Option<String>>,
+    /// Whether the command that is running has reported something that went
+    /// wrong.  Every built-in prints its own diagnostics, so this is what
+    /// turns "it said so" into a non-zero exit status.
+    failed: Cell<bool>,
+    /// The exit status of the last command, which `$?` expands to.
+    status: Cell<i32>,
 }
 
 impl Term {
@@ -52,6 +58,8 @@ impl Term {
         Term {
             console,
             capture: RefCell::new(None),
+            failed: Cell::new(false),
+            status: Cell::new(0),
         }
     }
 
@@ -68,6 +76,24 @@ impl Term {
     fn line(&self, s: &str) {
         self.put(s);
         self.put("\n");
+    }
+
+    /// Print a diagnostic and remember that the command failed.
+    fn error(&self, s: &str) {
+        self.failed.set(true);
+        self.line(s);
+    }
+
+    /// Start a command with a clean slate.
+    fn clear_failure(&self) {
+        self.failed.set(false);
+    }
+
+    /// Record the exit status of the command that just ran, so `$?` and the
+    /// next command of a list see it.
+    fn finish(&self, status: i32) -> i32 {
+        self.status.set(status);
+        status
     }
 
     /// From here on everything a command prints is collected instead of being
@@ -142,7 +168,7 @@ fn main() -> ! {
         match msg.words[0] as u8 {
             b'\n' | b'\r' => {
                 term.put("\n");
-                dispatch(
+                let _ = dispatch(
                     &term,
                     fs,
                     k1fs,
@@ -151,6 +177,7 @@ fn main() -> ! {
                     &mut cwd,
                     &mut env,
                     line.trim(),
+                    0,
                 );
                 line.clear();
                 term.put(PROMPT);
@@ -209,8 +236,8 @@ fn split_redirect(line: &str) -> Option<(&str, &str, bool)> {
     Some((command, target, append))
 }
 
-/// Run one command line, honouring a trailing `> <path>` / `>> <path>`: the
-/// command's output is captured and written to that file instead of the console.
+/// Run one command line: a # comment is dropped, then the ; / && / ||
+/// list is walked.  Returns the exit status of the last command that ran.
 fn dispatch(
     term: &Term,
     fs: Option<Cap>,
@@ -220,24 +247,83 @@ fn dispatch(
     cwd: &mut String,
     env: &mut Vec<(String, String)>,
     line: &str,
-) {
+    depth: usize,
+) -> i32 {
+    let line = strip_comment(line).trim();
+    if line.is_empty() {
+        return 0;
+    }
+    list(term, fs, k1fs, net, control, cwd, env, line, depth)
+}
+
+/// The commands of a list such as "a ; b && c || d", run left to right.  &&
+/// runs the next command only when the previous one succeeded, || only when
+/// it failed, and ; always runs it.  The status of the list is that of the
+/// last command that actually ran.
+fn list(
+    term: &Term,
+    fs: Option<Cap>,
+    k1fs: Option<Cap>,
+    net: Option<Cap>,
+    control: Option<Cap>,
+    cwd: &mut String,
+    env: &mut Vec<(String, String)>,
+    line: &str,
+    depth: usize,
+) -> i32 {
+    let mut status = 0;
+    let mut pending: Option<Op> = None;
+    for (command, next_op) in split_list(line) {
+        let command = command.trim();
+        if !command.is_empty() {
+            let skip = match pending {
+                Some(Op::And) => status != 0,
+                Some(Op::Or) => status == 0,
+                Some(Op::Semi) | None => false,
+            };
+            if !skip {
+                status = redirected(term, fs, k1fs, net, control, cwd, env, command, depth);
+            }
+        }
+        pending = next_op;
+    }
+    status
+}
+
+/// Run one command of a list, honouring a trailing > <path> or >> <path>: the
+/// command's output is captured and written to that file instead of the
+/// console.
+fn redirected(
+    term: &Term,
+    fs: Option<Cap>,
+    k1fs: Option<Cap>,
+    net: Option<Cap>,
+    control: Option<Cap>,
+    cwd: &mut String,
+    env: &mut Vec<(String, String)>,
+    line: &str,
+    depth: usize,
+) -> i32 {
     let Some((command, target, append)) = split_redirect(line) else {
-        pipeline(term, fs, k1fs, net, control, cwd, env, line);
-        return;
+        return pipeline(term, fs, k1fs, net, control, cwd, env, line, depth);
     };
     // Resolved before the capture starts, so a bad path is reported on screen.
     let Some(path) = path_or_report(term, "redirect", cwd, target) else {
-        return;
+        return term.finish(1);
     };
     term.begin_capture();
-    pipeline(term, fs, k1fs, net, control, cwd, env, command);
+    let status = pipeline(term, fs, k1fs, net, control, cwd, env, command, depth);
     let captured = term.end_capture();
-    redirect(term, fs, k1fs, &path, append, captured.as_bytes());
+    if !redirect(term, fs, k1fs, &path, append, captured.as_bytes()) {
+        return term.finish(1);
+    }
+    status
 }
 
-/// Run the stages of `cmd1 | cmd2 | cmd3`.  Every stage but the last has its
-/// output captured and handed to the next one as its standard input; the last
-/// stage writes to the console (or to the redirection target).
+/// Run the stages of a pipeline.  Every stage but the last has its output
+/// captured and handed to the next one as its standard input; the last stage
+/// writes to the console (or to the redirection target).  The status of a
+/// pipeline is that of its last stage.
 fn pipeline(
     term: &Term,
     fs: Option<Cap>,
@@ -247,14 +333,16 @@ fn pipeline(
     cwd: &mut String,
     env: &mut Vec<(String, String)>,
     line: &str,
-) {
+    depth: usize,
+) -> i32 {
     let stages = split_pipeline(line);
     let last = stages.len().saturating_sub(1);
     let mut input: Option<String> = None;
+    let mut status = 0;
     for (i, stage) in stages.iter().enumerate() {
         let stage = *stage;
         if i == last {
-            run(
+            status = run(
                 term,
                 fs,
                 k1fs,
@@ -264,10 +352,11 @@ fn pipeline(
                 env,
                 stage,
                 input.as_deref(),
+                depth,
             );
         } else {
             term.begin_capture();
-            run(
+            let _ = run(
                 term,
                 fs,
                 k1fs,
@@ -277,25 +366,35 @@ fn pipeline(
                 env,
                 stage,
                 input.as_deref(),
+                depth,
             );
             input = Some(term.end_capture());
         }
     }
+    status
 }
 
-/// Split a command line at every unquoted `|`.
+/// Split a command line at every unquoted `|`.  A double `||` has already
+/// been taken apart by [`split_list`], so whatever reaches here is a pipe.
 fn split_pipeline(line: &str) -> Vec<&str> {
     let mut stages: Vec<&str> = Vec::new();
     let mut start = 0usize;
-    let mut quoted = false;
+    let mut quote: Option<u8> = None;
     for (i, b) in line.bytes().enumerate() {
-        match b {
-            b'"' => quoted = !quoted,
-            b'|' if !quoted => {
-                stages.push(line[start..i].trim());
-                start = i + 1;
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                }
             }
-            _ => {}
+            None => match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'|' => {
+                    stages.push(line[start..i].trim());
+                    start = i + 1;
+                }
+                _ => {}
+            },
         }
     }
     stages.push(line[start..].trim());
@@ -311,7 +410,7 @@ fn redirect(
     path: &Resolved,
     append: bool,
     captured: &[u8],
-) {
+) -> bool {
     let name = if append { ">>" } else { ">" };
     let mut data: Vec<u8> = Vec::new();
     if append {
@@ -321,31 +420,31 @@ fn redirect(
         match existing {
             Some(Ok(preview)) => {
                 if preview.truncated {
-                    term.line(&format!(
+                    term.error(&format!(
                         "{}: {}: file too large to append to",
                         name, path.virtual_path
                     ));
-                    return;
+                    return false;
                 }
                 data.extend_from_slice(&preview.bytes);
             }
             // A file that is not there yet is simply created by the append.
             Some(Err(_)) => {}
-            None => return,
+            None => return false,
         }
     }
     if data.len() + captured.len() > COPY_LIMIT {
-        term.line(&format!(
+        term.error(&format!(
             "{}: {}: output too large for one create request",
             name, path.virtual_path
         ));
-        return;
+        return false;
     }
     data.extend_from_slice(captured);
     let result = with_vol(term, fs, k1fs, path.volume, |c| {
         c.create(&path.native, &data, true)
     });
-    mutation_result(term, name, &path.virtual_path, result);
+    mutation_result(term, name, &path.virtual_path, result)
 }
 
 fn run(
@@ -358,8 +457,14 @@ fn run(
     env: &mut Vec<(String, String)>,
     line: &str,
     stdin: Option<&str>,
-) {
-    let (cmd, rest) = split_word(line);
+    depth: usize,
+) -> i32 {
+    // Every argument goes through the same expansion echo always had, so a
+    // variable and the last exit status mean the same thing to every built-in.
+    let line = expand_vars(env.as_slice(), term.status.get(), line);
+    let (cmd, rest) = split_word(&line);
+    term.clear_failure();
+    let mut status = 0;
     match cmd {
         "" => {}
         "help" => help(term),
@@ -368,7 +473,7 @@ fn run(
         "ls" => {
             let input = if rest.is_empty() { cwd.as_str() } else { rest };
             let Some(path) = path_or_report(term, "ls", cwd, input) else {
-                return;
+                return term.finish(1);
             };
             let add_k1fs = k1fs.is_some() && path.virtual_path == "/";
             let _ = with_vol(term, fs, k1fs, path.volume, |c| {
@@ -384,7 +489,7 @@ fn run(
             }
             _ => {
                 let Some(path) = required_path(term, "cat", cwd, rest) else {
-                    return;
+                    return term.finish(1);
                 };
                 cat(term, fs, k1fs, &path);
             }
@@ -392,7 +497,7 @@ fn run(
         "write" => write_command(term, fs, k1fs, cwd, rest),
         "touch" => {
             let Some(path) = required_path(term, "touch", cwd, rest) else {
-                return;
+                return term.finish(1);
             };
             let result = with_vol(term, fs, k1fs, path.volume, |c| {
                 c.create(&path.native, b"", false)
@@ -405,14 +510,14 @@ fn run(
         }
         "mkdir" => {
             let Some(path) = required_path(term, "mkdir", cwd, rest) else {
-                return;
+                return term.finish(1);
             };
             let result = with_vol(term, fs, k1fs, path.volume, |c| c.mkdir(&path.native));
             mutation_result(term, "mkdir", &path.virtual_path, result);
         }
         "rm" => {
             let Some(path) = required_path(term, "rm", cwd, rest) else {
-                return;
+                return term.finish(1);
             };
             let result = with_vol(term, fs, k1fs, path.volume, |c| c.unlink(&path.native));
             mutation_result(term, "rm", &path.virtual_path, result);
@@ -422,7 +527,7 @@ fn run(
         "cp" => cp(term, fs, k1fs, cwd, rest),
         "stat" => {
             let Some(path) = required_path(term, "stat", cwd, rest) else {
-                return;
+                return term.finish(1);
             };
             let _ = with_vol(term, fs, k1fs, path.volume, |c| {
                 match c.stat(&path.native) {
@@ -481,7 +586,13 @@ fn run(
         "sha256" => sha256_cmd(term, fs, k1fs, cwd, rest),
         "which" => which(term, fs, k1fs, rest),
         "true" => {}
-        "false" => {}
+        "false" => status = 1,
+        "test" => status = test_cmd(term, fs, k1fs, cwd, rest),
+        "[" => status = bracket_cmd(term, fs, k1fs, cwd, rest),
+        "diff" => status = diff_cmd(term, fs, k1fs, cwd, rest),
+        "basename" => status = basename_cmd(term, rest),
+        "dirname" => status = dirname_cmd(term, rest),
+        "source" => status = source_cmd(term, fs, k1fs, net, control, cwd, env, rest, depth),
         "hexdump" => hexdump(term, fs, k1fs, cwd, rest),
         "env" => {
             for (key, value) in env.iter() {
@@ -495,28 +606,32 @@ fn run(
         "ifconfig" => ifconfig_cmd(term, net),
         "ss" => ss_cmd(term, net),
         "resolve" => resolve_cmd(term, net, rest),
-        "run" => run_cmd(
-            term,
-            fs,
-            k1fs,
-            net,
-            control,
-            cwd,
-            env.as_slice(),
-            rest,
-            false,
-        ),
-        "runbg" => run_cmd(
-            term,
-            fs,
-            k1fs,
-            net,
-            control,
-            cwd,
-            env.as_slice(),
-            rest,
-            true,
-        ),
+        "run" => {
+            status = run_cmd(
+                term,
+                fs,
+                k1fs,
+                net,
+                control,
+                cwd,
+                env.as_slice(),
+                rest,
+                false,
+            )
+        }
+        "runbg" => {
+            status = run_cmd(
+                term,
+                fs,
+                k1fs,
+                net,
+                control,
+                cwd,
+                env.as_slice(),
+                rest,
+                true,
+            )
+        }
         "kill" => kill_cmd(term, control, rest),
         "ver" => term.line(&format!(
             "K1K {} - shell, task {}",
@@ -524,9 +639,17 @@ fn run(
             info().task_id
         )),
         "clear" => term.put("\x1b[2J\x1b[H"),
-        "echo" => echo_cmd(term, env.as_slice(), rest),
-        other => term.line(&format!("{}: not a built-in command (try 'help')", other)),
+        "echo" => term.line(&split_words(rest).join(" ")),
+        other => {
+            term.error(&format!("{}: not a built-in command (try 'help')", other));
+            status = 127;
+        }
     }
+    // A built-in that said something went wrong did not succeed.
+    if status == 0 && term.failed.get() {
+        status = 1;
+    }
+    term.finish(status)
 }
 
 fn help(term: &Term) {
@@ -583,6 +706,17 @@ fn help(term: &Term) {
     term.line("false                the same, for symmetry with scripts");
     term.line("hexdump <path> [n]   hex and ASCII dump (default 256 B, max 1024 B)");
     term.line("cmd1 | cmd2          pipe the output of cmd1 into cmd2");
+    term.line("cmd1 ; cmd2          run cmd2 after cmd1, whatever happened");
+    term.line("cmd1 && cmd2         run cmd2 only when cmd1 succeeded");
+    term.line("cmd1 || cmd2         run cmd2 only when cmd1 failed");
+    term.line("$?                   the exit status of the last command");
+    term.line("# ...                a comment to the end of the line");
+    term.line("test <expr>          -f -d -e -z -n = != -eq -ne -lt -le -gt -ge !");
+    term.line("[ <expr> ]           the same, with the closing bracket");
+    term.line("diff <f1> <f2>       line diff: 0 equal, 1 differ, 2 unreadable");
+    term.line("basename <path> [suffix]  the last component of a path");
+    term.line("dirname <path>       the directory part of a path");
+    term.line("source <file>        run the lines of a script from / or /k1fs");
     term.line("cmd > <path>         write the command's output to a file");
     term.line("cmd >> <path>        append the command's output to a file");
 }
@@ -642,7 +776,7 @@ fn read_text(
 fn head(term: &Term, fs: Option<Cap>, k1fs: Option<Cap>, cwd: &str, rest: &str) {
     let (name, count) = split_word(rest);
     if name.is_empty() {
-        term.line("usage: head <path> [n]");
+        term.error("usage: head <path> [n]");
         return;
     }
     let n = if count.is_empty() {
@@ -651,7 +785,7 @@ fn head(term: &Term, fs: Option<Cap>, k1fs: Option<Cap>, cwd: &str, rest: &str) 
         match count.parse::<usize>() {
             Ok(n) => n,
             Err(_) => {
-                term.line("usage: head <path> [n]");
+                term.error("usage: head <path> [n]");
                 return;
             }
         }
@@ -712,17 +846,17 @@ fn warp_file(client: &FileClient, path: &str) -> Option<Vec<u8>> {
 fn warp(term: &Term, k1fs: Option<Cap>, rest: &str) {
     let mode = if rest.is_empty() { "status" } else { rest };
     if mode != "list" && mode != "status" {
-        term.line("usage: warp [list|status]");
+        term.error("usage: warp [list|status]");
         return;
     }
     let Some(ep) = k1fs else {
-        term.line("warp: no 'k1fs' capability in my manifest entry");
+        term.error("warp: no 'k1fs' capability in my manifest entry");
         return;
     };
     let mut client = match FileClient::new(ep, CLIENT_PAGES) {
         Ok(c) => c,
         Err(e) => {
-            term.line(&format!("warp: cannot reach the k1fs service: {:?}", e));
+            term.error(&format!("warp: cannot reach the k1fs service: {:?}", e));
             return;
         }
     };
@@ -782,11 +916,11 @@ fn net_resolve(net: Cap, host: &str) -> Option<[u8; 4]> {
 fn resolve_cmd(term: &Term, net: Option<Cap>, rest: &str) {
     let (host, extra) = split_word(rest);
     if host.is_empty() || !extra.is_empty() {
-        term.line("usage: resolve <host>");
+        term.error("usage: resolve <host>");
         return;
     }
     let Some(net) = net else {
-        term.line("resolve: net capability not granted");
+        term.error("resolve: net capability not granted");
         return;
     };
     match net_resolve(net, host) {
@@ -794,7 +928,7 @@ fn resolve_cmd(term: &Term, net: Option<Cap>, rest: &str) {
             "{} -> {}.{}.{}.{}",
             host, ip[0], ip[1], ip[2], ip[3]
         )),
-        None => term.line("resolve: failed"),
+        None => term.error("resolve: failed"),
     }
 }
 
@@ -829,11 +963,11 @@ fn df_cmd(term: &Term, fs: Option<Cap>, k1fs: Option<Cap>) {
 
 fn ifconfig_cmd(term: &Term, net: Option<Cap>) {
     if net.is_none() {
-        term.line("ifconfig: net capability not granted");
+        term.error("ifconfig: net capability not granted");
         return;
     }
     let Some(mut client) = netproto::NetClient::new() else {
-        term.line("ifconfig: cannot connect to net");
+        term.error("ifconfig: cannot connect to net");
         return;
     };
     match client.info() {
@@ -876,17 +1010,17 @@ fn ifconfig_cmd(term: &Term, net: Option<Cap>) {
                 i.tcp_active, i.udp_active
             ));
         }
-        Err(_) => term.line("ifconfig: net INFO failed"),
+        Err(_) => term.error("ifconfig: net INFO failed"),
     }
 }
 
 fn ss_cmd(term: &Term, net: Option<Cap>) {
     if net.is_none() {
-        term.line("ss: net capability not granted");
+        term.error("ss: net capability not granted");
         return;
     }
     let Some(mut client) = netproto::NetClient::new() else {
-        term.line("ss: cannot connect to net");
+        term.error("ss: cannot connect to net");
         return;
     };
     let mut entries = [netproto::SockEntry::default(); 16];
@@ -922,7 +1056,7 @@ fn ss_cmd(term: &Term, net: Option<Cap>) {
                 ));
             }
         }
-        Err(_) => term.line("ss: net SOCKS failed"),
+        Err(_) => term.error("ss: net SOCKS failed"),
     }
 }
 
@@ -933,7 +1067,7 @@ fn dmesg_cmd(term: &Term, rest: &str) {
         match rest.trim().parse::<usize>() {
             Ok(n) => Some(n),
             Err(_) => {
-                term.line("usage: dmesg [n]");
+                term.error("usage: dmesg [n]");
                 return;
             }
         }
@@ -951,14 +1085,15 @@ fn dmesg_cmd(term: &Term, rest: &str) {
                 term.line(line.trim_end_matches('\r'));
             }
         }
-        Err(_) => term.line("dmesg: syscall failed"),
+        Err(_) => term.error("dmesg: syscall failed"),
     }
 }
 
 /// `run <path> [args...]` / `runbg <path> [args...]`: load an ELF from the
 /// virtual filesystem and start it as a oneshot service, passing the shell's
 /// own `fs`, `k1fs`, `net` and `console` capabilities through. `run` waits for
-/// the program to finish and prints its exit code; `runbg` returns at once.
+/// the program to finish, prints its exit code and reports it as the status of
+/// the command; `runbg` returns at once and reports 0 once the program started.
 fn run_cmd(
     term: &Term,
     fs: Option<Cap>,
@@ -969,27 +1104,27 @@ fn run_cmd(
     env: &[(String, String)],
     rest: &str,
     background: bool,
-) {
+) -> i32 {
     let cmd_name = if background { "runbg" } else { "run" };
     let Some(ctl) = control else {
-        term.line(&format!(
+        term.error(&format!(
             "{}: no 'control' capability in my manifest entry",
             cmd_name
         ));
-        return;
+        return 1;
     };
     let (input, extra_args) = split_word(rest);
     if input.is_empty() {
-        term.line(&format!("usage: {} <path> [args...]", cmd_name));
-        return;
+        term.error(&format!("usage: {} <path> [args...]", cmd_name));
+        return 1;
     }
 
     // Resolve the path; a bare name also tries /SVC/<UPPER>.ELF.
     let path = match resolve(cwd, input) {
         Ok(p) => p,
         Err(why) => {
-            term.line(&format!("{}: {}", cmd_name, why));
-            return;
+            term.error(&format!("{}: {}", cmd_name, why));
+            return 1;
         }
     };
     let path = if !input.contains('/') {
@@ -1007,22 +1142,22 @@ fn run_cmd(
         Volume::Fat16 => fs,
         Volume::K1fs => k1fs,
     }) else {
-        term.line(&format!(
+        term.error(&format!(
             "{}: no '{}' capability in my manifest entry",
             cmd_name,
             path.volume.cap_name()
         ));
-        return;
+        return 1;
     };
 
     let mut client = match FileClient::new(ep, CLIENT_PAGES) {
         Ok(c) => c,
         Err(e) => {
-            term.line(&format!(
+            term.error(&format!(
                 "{}: cannot reach the file service: {:?}",
                 cmd_name, e
             ));
-            return;
+            return 1;
         }
     };
 
@@ -1030,46 +1165,46 @@ fn run_cmd(
     let st = match client.stat(&path.native) {
         Ok(st) => st,
         Err(e) => {
-            term.line(&format!("{}: {}: {:?}", cmd_name, path.virtual_path, e));
+            term.error(&format!("{}: {}: {:?}", cmd_name, path.virtual_path, e));
             client.disconnect();
-            return;
+            return 1;
         }
     };
     if st.is_dir || st.size == 0 {
-        term.line(&format!(
+        term.error(&format!(
             "{}: {}: not an ELF image",
             cmd_name, path.virtual_path
         ));
         client.disconnect();
-        return;
+        return 1;
     }
     let size = st.size as usize;
     let pages = size.div_ceil(4096);
     let img_cap = match k1k_rt::mem_create(pages) {
         Ok(c) => c,
         Err(e) => {
-            term.line(&format!(
+            term.error(&format!(
                 "{}: cannot allocate {} pages: {:?}",
                 cmd_name, pages, e
             ));
             client.disconnect();
-            return;
+            return 1;
         }
     };
     let img_ptr = match k1k_rt::mem_map(img_cap, true) {
         Ok(p) => p,
         Err(e) => {
-            term.line(&format!("{}: cannot map image: {:?}", cmd_name, e));
+            term.error(&format!("{}: cannot map image: {:?}", cmd_name, e));
             client.disconnect();
-            return;
+            return 1;
         }
     };
     let file = match client.open(&path.native) {
         Ok(f) => f,
         Err(e) => {
-            term.line(&format!("{}: {}: {:?}", cmd_name, path.virtual_path, e));
+            term.error(&format!("{}: {}: {:?}", cmd_name, path.virtual_path, e));
             client.disconnect();
-            return;
+            return 1;
         }
     };
     let dest = unsafe { core::slice::from_raw_parts_mut(img_ptr, size) };
@@ -1096,8 +1231,8 @@ fn run_cmd(
     let _ = client.close(file);
     client.disconnect();
     if !read_ok || offset != size {
-        term.line(&format!("{}: {}: read failed", cmd_name, path.virtual_path));
-        return;
+        term.error(&format!("{}: {}: read failed", cmd_name, path.virtual_path));
+        return 1;
     }
 
     // Derive the service name from the file name: /SVC/CHELLO.ELF -> chello.
@@ -1162,19 +1297,28 @@ fn run_cmd(
         Ok(pid) => {
             if background {
                 term.line(&format!("started {} as pid {}", name, pid));
+                0
             } else {
                 match k1k_rt::wait_task(pid, false) {
                     Ok(code) => {
-                        term.line(&format!("run: {} (pid {}) exited with {}", name, pid, code))
+                        term.line(&format!("run: {} (pid {}) exited with {}", name, pid, code));
+                        // The program that ran decides the status of `run`.
+                        code as i32
                     }
-                    Err(e) => term.line(&format!(
-                        "run: {} (pid {}): wait failed: {:?}",
-                        name, pid, e
-                    )),
+                    Err(e) => {
+                        term.error(&format!(
+                            "run: {} (pid {}): wait failed: {:?}",
+                            name, pid, e
+                        ));
+                        1
+                    }
                 }
             }
         }
-        Err(e) => term.line(&format!("{}: spawn failed: {:?}", cmd_name, e)),
+        Err(e) => {
+            term.error(&format!("{}: spawn failed: {:?}", cmd_name, e));
+            1
+        }
     }
 }
 
@@ -1182,31 +1326,31 @@ fn run_cmd(
 fn kill_cmd(term: &Term, control: Option<Cap>, rest: &str) {
     let (pid_str, extra) = split_word(rest);
     if pid_str.is_empty() || !extra.is_empty() {
-        term.line("usage: kill <pid>");
+        term.error("usage: kill <pid>");
         return;
     }
     let Some(ctl) = control else {
-        term.line("kill: no 'control' capability in my manifest entry");
+        term.error("kill: no 'control' capability in my manifest entry");
         return;
     };
     let pid = match pid_str.parse::<u32>() {
         Ok(p) => p,
         Err(_) => {
-            term.line(&format!("kill: '{}': not a number", pid_str));
+            term.error(&format!("kill: '{}': not a number", pid_str));
             return;
         }
     };
     match k1k_rt::kill_task(ctl, pid) {
         Ok(()) => term.line(&format!("killed pid {}", pid)),
-        Err(Error::Perm) => term.line(&format!("kill: pid {}: not permitted", pid)),
-        Err(Error::Inval) => term.line(&format!("kill: pid {}: no such task", pid)),
-        Err(e) => term.line(&format!("kill: pid {}: {:?}", pid, e)),
+        Err(Error::Perm) => term.error(&format!("kill: pid {}: not permitted", pid)),
+        Err(Error::Inval) => term.error(&format!("kill: pid {}: no such task", pid)),
+        Err(e) => term.error(&format!("kill: pid {}: {:?}", pid, e)),
     }
 }
 
 fn required_path<'a>(term: &Term, command: &str, cwd: &str, rest: &'a str) -> Option<Resolved> {
     if rest.is_empty() {
-        term.line(&format!("usage: {} <path>", command));
+        term.error(&format!("usage: {} <path>", command));
         return None;
     }
     path_or_report(term, command, cwd, rest)
@@ -1216,7 +1360,7 @@ fn path_or_report(term: &Term, command: &str, cwd: &str, input: &str) -> Option<
     match resolve(cwd, input) {
         Ok(path) => Some(path),
         Err(why) => {
-            term.line(&format!("{}: {}", command, why));
+            term.error(&format!("{}: {}", command, why));
             None
         }
     }
@@ -1293,7 +1437,7 @@ fn cd(term: &Term, fs: Option<Cap>, k1fs: Option<Cap>, cwd: &mut String, rest: &
         match c.stat(&path.native) {
             Ok(st) if st.is_dir => true,
             Ok(_) => {
-                term.line(&format!("cd: {}: not a directory", path.virtual_path));
+                term.error(&format!("cd: {}: not a directory", path.virtual_path));
                 false
             }
             Err(e) => {
@@ -1323,7 +1467,7 @@ fn with_vol<T>(
         Volume::K1fs => k1fs,
     };
     let Some(ep) = ep else {
-        term.line(&format!(
+        term.error(&format!(
             "no '{}' capability in my manifest entry",
             volume.cap_name()
         ));
@@ -1336,7 +1480,7 @@ fn with_vol<T>(
             Some(result)
         }
         Err(e) => {
-            term.line(&format!(
+            term.error(&format!(
                 "cannot reach the {} service: {:?}",
                 volume.cap_name(),
                 e
@@ -1440,7 +1584,7 @@ fn cat(term: &Term, fs: Option<Cap>, k1fs: Option<Cap>, path: &Resolved) {
 fn write_command(term: &Term, fs: Option<Cap>, k1fs: Option<Cap>, cwd: &str, rest: &str) {
     let (name, text) = split_word(rest);
     if name.is_empty() || text.is_empty() {
-        term.line("usage: write <path> <text>");
+        term.error("usage: write <path> <text>");
         return;
     }
     let Some(path) = path_or_report(term, "write", cwd, name) else {
@@ -1465,9 +1609,9 @@ fn rmdir(term: &Term, fs: Option<Cap>, k1fs: Option<Cap>, cwd: &str, rest: &str)
         let result = with_vol(term, fs, k1fs, path.volume, |c| c.stat(&path.native));
         match result {
             Some(Ok(st)) if !st.is_dir => {
-                term.line(&format!("rmdir: {}: not a directory", path.virtual_path));
+                term.error(&format!("rmdir: {}: not a directory", path.virtual_path));
             }
-            Some(Ok(_)) => term.line(&format!(
+            Some(Ok(_)) => term.error(&format!(
                 "rmdir: {}: not supported on fat16",
                 path.virtual_path
             )),
@@ -1480,16 +1624,16 @@ fn rmdir(term: &Term, fs: Option<Cap>, k1fs: Option<Cap>, cwd: &str, rest: &str)
     match result {
         Some(Ok(())) => {}
         Some(Err(fsproto::NOTEMPTY)) => {
-            term.line(&format!(
+            term.error(&format!(
                 "rmdir: {}: directory not empty",
                 path.virtual_path
             ));
         }
         Some(Err(fsproto::NOTDIR)) => {
-            term.line(&format!("rmdir: {}: not a directory", path.virtual_path));
+            term.error(&format!("rmdir: {}: not a directory", path.virtual_path));
         }
         Some(Err(fsproto::INVAL)) => {
-            term.line(&format!(
+            term.error(&format!(
                 "rmdir: {}: cannot remove the root",
                 path.virtual_path
             ));
@@ -1501,7 +1645,7 @@ fn rmdir(term: &Term, fs: Option<Cap>, k1fs: Option<Cap>, cwd: &str, rest: &str)
 
 fn mv(term: &Term, fs: Option<Cap>, k1fs: Option<Cap>, cwd: &str, rest: &str) {
     let Some((source, destination)) = two_paths(rest) else {
-        term.line("usage: mv <src> <dst>");
+        term.error("usage: mv <src> <dst>");
         return;
     };
     let Some(source) = path_or_report(term, "mv", cwd, source) else {
@@ -1511,7 +1655,7 @@ fn mv(term: &Term, fs: Option<Cap>, k1fs: Option<Cap>, cwd: &str, rest: &str) {
         return;
     };
     if source.volume != destination.volume {
-        term.line(&format!(
+        term.error(&format!(
             "mv: cross-volume move from {} to {} is not supported (use cp)",
             source.volume.name(),
             destination.volume.name()
@@ -1526,7 +1670,7 @@ fn mv(term: &Term, fs: Option<Cap>, k1fs: Option<Cap>, cwd: &str, rest: &str) {
 
 fn cp(term: &Term, fs: Option<Cap>, k1fs: Option<Cap>, cwd: &str, rest: &str) {
     let Some((source, destination)) = two_paths(rest) else {
-        term.line("usage: cp <src> <dst>");
+        term.error("usage: cp <src> <dst>");
         return;
     };
     let Some(source) = path_or_report(term, "cp", cwd, source) else {
@@ -1549,7 +1693,7 @@ fn cp(term: &Term, fs: Option<Cap>, k1fs: Option<Cap>, cwd: &str, rest: &str) {
         }
     };
     if preview.truncated {
-        term.line(&format!(
+        term.error(&format!(
             "cp: {}: file too large for one create request",
             source.virtual_path
         ));
@@ -1561,16 +1705,24 @@ fn cp(term: &Term, fs: Option<Cap>, k1fs: Option<Cap>, cwd: &str, rest: &str) {
     mutation_result(term, "cp", &destination.virtual_path, result);
 }
 
-fn mutation_result(term: &Term, command: &str, path: &str, result: Option<Result<(), u64>>) {
+fn mutation_result(
+    term: &Term,
+    command: &str,
+    path: &str,
+    result: Option<Result<(), u64>>,
+) -> bool {
     match result {
-        Some(Ok(())) => {}
-        Some(Err(status)) => report_status(term, command, path, status),
-        None => {}
+        Some(Ok(())) => true,
+        Some(Err(status)) => {
+            report_status(term, command, path, status);
+            false
+        }
+        None => false,
     }
 }
 
 fn report_status(term: &Term, command: &str, path: &str, status: u64) {
-    term.line(&format!(
+    term.error(&format!(
         "{}: {}: {}",
         command,
         path,
@@ -1579,7 +1731,7 @@ fn report_status(term: &Term, command: &str, path: &str, status: u64) {
 }
 
 fn report_io(term: &Term, command: &str, path: &str, error: Error) {
-    term.line(&format!("{}: {}: {:?}", command, path, error));
+    term.error(&format!("{}: {}: {:?}", command, path, error));
 }
 
 /// Civil date from days since 1970-01-01, using the proleptic Gregorian
@@ -1635,16 +1787,16 @@ fn seed_env() -> Vec<(String, String)> {
 fn export(term: &Term, env: &mut Vec<(String, String)>, rest: &str) {
     let (assignment, extra) = split_word(rest);
     if assignment.is_empty() || !extra.is_empty() {
-        term.line("usage: export KEY=VAL");
+        term.error("usage: export KEY=VAL");
         return;
     }
     let Some((key, value)) = assignment.split_once('=') else {
-        term.line("usage: export KEY=VAL");
+        term.error("usage: export KEY=VAL");
         return;
     };
     let key = key.trim();
     if key.is_empty() {
-        term.line("usage: export KEY=VAL");
+        term.error("usage: export KEY=VAL");
         return;
     }
     for entry in env.iter_mut() {
@@ -1687,7 +1839,7 @@ fn grep(
     }
     let (pattern, path_arg) = split_word(args);
     if pattern.is_empty() || (path_arg.is_empty() && stdin.is_none()) {
-        term.line("usage: grep [-i] [-v] [-c] <pattern> [path]");
+        term.error("usage: grep [-i] [-v] [-c] <pattern> [path]");
         return;
     }
     let Some(text) = text_source(term, fs, k1fs, cwd, "grep", path_arg, stdin) else {
@@ -1722,7 +1874,7 @@ fn grep(
 fn hexdump(term: &Term, fs: Option<Cap>, k1fs: Option<Cap>, cwd: &str, rest: &str) {
     let (name, count) = split_word(rest);
     if name.is_empty() {
-        term.line("usage: hexdump <path> [bytes]");
+        term.error("usage: hexdump <path> [bytes]");
         return;
     }
     let limit = if count.is_empty() {
@@ -1731,7 +1883,7 @@ fn hexdump(term: &Term, fs: Option<Cap>, k1fs: Option<Cap>, cwd: &str, rest: &st
         match count.parse::<usize>() {
             Ok(n) => n.min(HEXDUMP_MAX),
             Err(_) => {
-                term.line("usage: hexdump <path> [bytes]");
+                term.error("usage: hexdump <path> [bytes]");
                 return;
             }
         }
@@ -1831,7 +1983,7 @@ fn tail(
         match count.parse::<usize>() {
             Ok(n) => (n, after_count),
             Err(_) => {
-                term.line("usage: tail [-n <count>] [path]");
+                term.error("usage: tail [-n <count>] [path]");
                 return;
             }
         }
@@ -1842,7 +1994,7 @@ fn tail(
     };
     let (path_arg, extra) = split_word(args);
     if !extra.is_empty() || (path_arg.is_empty() && stdin.is_none()) {
-        term.line("usage: tail [-n <count>] [path]");
+        term.error("usage: tail [-n <count>] [path]");
         return;
     }
     let Some(text) = text_source(term, fs, k1fs, cwd, "tail", path_arg, stdin) else {
@@ -1873,7 +2025,7 @@ fn sort_cmd(
     };
     let (path_arg, extra) = split_word(args);
     if !extra.is_empty() || (path_arg.is_empty() && stdin.is_none()) {
-        term.line("usage: sort [-r] [path]");
+        term.error("usage: sort [-r] [path]");
         return;
     }
     let Some(text) = text_source(term, fs, k1fs, cwd, "sort", path_arg, stdin) else {
@@ -1908,7 +2060,7 @@ fn uniq_cmd(
     };
     let (path_arg, extra) = split_word(args);
     if !extra.is_empty() || (path_arg.is_empty() && stdin.is_none()) {
-        term.line("usage: uniq [-c] [path]");
+        term.error("usage: uniq [-c] [path]");
         return;
     }
     let Some(text) = text_source(term, fs, k1fs, cwd, "uniq", path_arg, stdin) else {
@@ -1961,11 +2113,11 @@ fn tee(
     };
     let (name, extra) = split_word(args);
     if name.is_empty() || !extra.is_empty() {
-        term.line("usage: tee [-a] <path>");
+        term.error("usage: tee [-a] <path>");
         return;
     }
     let Some(text) = stdin else {
-        term.line("tee: needs a pipe as its input");
+        term.error("tee: needs a pipe as its input");
         return;
     };
     let Some(path) = path_or_report(term, "tee", cwd, name) else {
@@ -1983,14 +2135,14 @@ fn seq_cmd(term: &Term, rest: &str) {
     let (first, after) = split_word(rest);
     let (second, extra) = split_word(after);
     if first.is_empty() || !extra.is_empty() {
-        term.line("usage: seq <n> | seq <a> <b>");
+        term.error("usage: seq <n> | seq <a> <b>");
         return;
     }
     let (from, to) = match (first.parse::<i64>(), second.parse::<i64>()) {
         (Ok(to), _) if second.is_empty() => (1i64, to),
         (Ok(from), Ok(to)) => (from, to),
         _ => {
-            term.line("usage: seq <n> | seq <a> <b>");
+            term.error("usage: seq <n> | seq <a> <b>");
             return;
         }
     };
@@ -1999,7 +2151,7 @@ fn seq_cmd(term: &Term, rest: &str) {
     }
     let count = to.saturating_sub(from).saturating_add(1);
     if count > SEQ_MAX {
-        term.line(&format!("seq: at most {} numbers", SEQ_MAX));
+        term.error(&format!("seq: at most {} numbers", SEQ_MAX));
         return;
     }
     let mut n = from;
@@ -2013,13 +2165,13 @@ fn seq_cmd(term: &Term, rest: &str) {
 fn sleep_cmd(term: &Term, rest: &str) {
     let (arg, extra) = split_word(rest);
     if arg.is_empty() || !extra.is_empty() {
-        term.line("usage: sleep <ms>");
+        term.error("usage: sleep <ms>");
         return;
     }
     match arg.parse::<u64>() {
         Ok(ms) if ms <= SLEEP_MAX_MS => k1k_rt::sleep_ms(ms),
-        Ok(_) => term.line(&format!("sleep: at most {} ms", SLEEP_MAX_MS)),
-        Err(_) => term.line("usage: sleep <ms>"),
+        Ok(_) => term.error(&format!("sleep: at most {} ms", SLEEP_MAX_MS)),
+        Err(_) => term.error("usage: sleep <ms>"),
     }
 }
 
@@ -2033,19 +2185,20 @@ fn hostname(term: &Term, env: &[(String, String)]) {
     term.line(name);
 }
 
-/// `echo <text>`: print text, expanding `$VAR` from the shell environment.
-fn echo_cmd(term: &Term, env: &[(String, String)], rest: &str) {
-    term.line(&expand_vars(env, rest));
-}
-
-/// Replace every `$NAME` in `text` with the value of that shell variable;
-/// an unset variable expands to nothing.
-fn expand_vars(env: &[(String, String)], text: &str) -> String {
+/// Replace every `$NAME` in `text` with the value of that shell variable and
+/// every `$?` with the exit status of the last command; an unset variable
+/// expands to nothing.
+fn expand_vars(env: &[(String, String)], status: i32, text: &str) -> String {
     let mut out = String::new();
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         if c != '$' {
             out.push(c);
+            continue;
+        }
+        if chars.peek() == Some(&'?') {
+            chars.next();
+            out.push_str(&format!("{}", status));
             continue;
         }
         let mut name = String::new();
@@ -2075,7 +2228,7 @@ const BUILTINS: &[&str] = &[
     "date", "uname", "uptime", "mem", "ps", "free", "head", "wc", "grep", "tail", "sort", "uniq",
     "tee", "seq", "sleep", "hostname", "find", "cut", "tr", "sha256", "which", "true", "false",
     "hexdump", "env", "export", "warp", "df", "dmesg", "ifconfig", "ss", "resolve", "run", "runbg",
-    "kill", "ver", "clear", "echo",
+    "kill", "ver", "clear", "echo", "test", "[", "diff", "basename", "dirname", "source",
 ];
 
 /// Bounds for `find`: a deep or wide tree must not grow the ring-3 heap.
@@ -2089,7 +2242,7 @@ const FIND_MAX_ENTRIES: usize = 256;
 fn find(term: &Term, fs: Option<Cap>, k1fs: Option<Cap>, cwd: &str, rest: &str) {
     let (name, extra) = split_word(rest);
     if !extra.is_empty() {
-        term.line("usage: find [path]");
+        term.error("usage: find [path]");
         return;
     }
     let input = if name.is_empty() { cwd } else { name };
@@ -2155,7 +2308,7 @@ fn find_walk(
     children.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     for (virtual_path, is_dir) in children {
         if *printed >= FIND_MAX_ENTRIES {
-            term.line(&format!("find: stopped after {} entries", FIND_MAX_ENTRIES));
+            term.error(&format!("find: stopped after {} entries", FIND_MAX_ENTRIES));
             return false;
         }
         *printed += 1;
@@ -2206,7 +2359,7 @@ fn cut(
             match single_char(spec) {
                 Some(c) => delim = c,
                 None => {
-                    term.line(usage);
+                    term.error(usage);
                     return;
                 }
             }
@@ -2216,7 +2369,7 @@ fn cut(
             match spec.parse::<usize>() {
                 Ok(n) if n >= 1 => field = Some(n),
                 _ => {
-                    term.line(usage);
+                    term.error(usage);
                     return;
                 }
             }
@@ -2227,11 +2380,11 @@ fn cut(
     }
     let (path_arg, extra) = split_word(args);
     let Some(field) = field else {
-        term.line(usage);
+        term.error(usage);
         return;
     };
     if !extra.is_empty() || (path_arg.is_empty() && stdin.is_none()) {
-        term.line(usage);
+        term.error(usage);
         return;
     }
     let Some(text) = text_source(term, fs, k1fs, cwd, "cut", path_arg, stdin) else {
@@ -2283,17 +2436,17 @@ fn tr_cmd(term: &Term, rest: &str, stdin: Option<&str>) {
     let (set1, rest) = split_word(rest);
     let (set2, extra) = split_word(rest);
     if set1.is_empty() || set2.is_empty() || !extra.is_empty() {
-        term.line("usage: tr <set1> <set2>");
+        term.error("usage: tr <set1> <set2>");
         return;
     }
     let Some(text) = stdin else {
-        term.line("tr: needs a pipe as its input");
+        term.error("tr: needs a pipe as its input");
         return;
     };
     let from = expand_set(set1);
     let to = expand_set(set2);
     if from.is_empty() || to.is_empty() {
-        term.line("usage: tr <set1> <set2>");
+        term.error("usage: tr <set1> <set2>");
         return;
     }
     let mut out: Vec<u8> = Vec::with_capacity(text.len());
@@ -2364,9 +2517,9 @@ fn sha256_cmd(term: &Term, fs: Option<Cap>, k1fs: Option<Cap>, cwd: &str, rest: 
     match result {
         Ok(digest) => term.line(&format!("{}  {}", hex_digest(&digest), path.virtual_path)),
         Err(HashError::IsDir) => {
-            term.line(&format!("sha256: {}: is a directory", path.virtual_path))
+            term.error(&format!("sha256: {}: is a directory", path.virtual_path))
         }
-        Err(HashError::TooLarge) => term.line(&format!(
+        Err(HashError::TooLarge) => term.error(&format!(
             "sha256: {}: larger than {} B",
             path.virtual_path, SHA256_LIMIT
         )),
@@ -2563,7 +2716,7 @@ impl Sha256 {
 fn which(term: &Term, fs: Option<Cap>, k1fs: Option<Cap>, rest: &str) {
     let (name, extra) = split_word(rest);
     if name.is_empty() || !extra.is_empty() {
-        term.line("usage: which <cmd>");
+        term.error("usage: which <cmd>");
         return;
     }
     if BUILTINS.contains(&name) {
@@ -2577,7 +2730,7 @@ fn which(term: &Term, fs: Option<Cap>, k1fs: Option<Cap>, rest: &str) {
         format!("/SVC/{}.ELF", name.to_uppercase())
     };
     let Ok(path) = resolve("/", &candidate) else {
-        term.line(&format!("{}: not found", name));
+        term.error(&format!("{}: not found", name));
         return;
     };
     let found = with_vol(term, fs, k1fs, path.volume, |c| {
@@ -2588,6 +2741,502 @@ fn which(term: &Term, fs: Option<Cap>, k1fs: Option<Cap>, rest: &str) {
     });
     match found {
         Some(true) => term.line(&path.virtual_path),
-        _ => term.line(&format!("{}: not found", name)),
+        _ => term.error(&format!("{}: not found", name)),
     }
+}
+
+// --- shell v9: lists, exit status, test / [ / diff / basename / dirname and
+// source ---
+
+/// How deep `source` may nest before the shell refuses to go further.
+const SOURCE_MAX_DEPTH: usize = 8;
+/// How much of a script `source` reads into the shell heap.
+const SOURCE_LIMIT: usize = 16_384;
+/// How much of each file `diff` reads.
+const DIFF_LIMIT: usize = 16_384;
+
+/// The operator that joins one command of a list to the next one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Op {
+    /// `;` — the next command runs whatever happened.
+    Semi,
+    /// `&&` — the next command runs only when this one succeeded.
+    And,
+    /// `||` — the next command runs only when this one failed.
+    Or,
+}
+
+/// Drop a comment: everything from the first unquoted `#` that starts a word
+/// to the end of the line.  A `#` inside quotes, or inside a word such as
+/// `a#b`, is ordinary text.
+fn strip_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut quote: Option<u8> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => return &line[..i],
+                _ => {}
+            },
+        }
+    }
+    line
+}
+
+/// Split a command line at every unquoted `;`, `&&` and `||`.  Every piece is
+/// returned with the operator that followed it, so the caller can decide
+/// whether the next piece runs at all.
+fn split_list(line: &str) -> Vec<(&str, Option<Op>)> {
+    let bytes = line.as_bytes();
+    let mut pieces: Vec<(&str, Option<Op>)> = Vec::new();
+    let mut start = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                }
+                i += 1;
+            }
+            None => match b {
+                b'"' | b'\'' => {
+                    quote = Some(b);
+                    i += 1;
+                }
+                b';' => {
+                    pieces.push((&line[start..i], Some(Op::Semi)));
+                    start = i + 1;
+                    i += 1;
+                }
+                b'&' if bytes.get(i + 1) == Some(&b'&') => {
+                    pieces.push((&line[start..i], Some(Op::And)));
+                    start = i + 2;
+                    i += 2;
+                }
+                b'|' if bytes.get(i + 1) == Some(&b'|') => {
+                    pieces.push((&line[start..i], Some(Op::Or)));
+                    start = i + 2;
+                    i += 2;
+                }
+                _ => i += 1,
+            },
+        }
+    }
+    pieces.push((&line[start..], None));
+    pieces
+}
+
+/// Split a command's arguments into words.  Single and double quotes keep a
+/// run of characters together and are removed, so `test "a b" = "a b"` sees
+/// two words.
+fn split_words(text: &str) -> Vec<String> {
+    let mut words: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut started = false;
+    let mut quote: Option<char> = None;
+    for c in text.chars() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                } else {
+                    current.push(c);
+                }
+            }
+            None => match c {
+                '"' | '\'' => {
+                    quote = Some(c);
+                    started = true;
+                }
+                c if c.is_whitespace() => {
+                    if started {
+                        words.push(core::mem::take(&mut current));
+                        started = false;
+                    }
+                }
+                c => {
+                    current.push(c);
+                    started = true;
+                }
+            },
+        }
+    }
+    if started {
+        words.push(current);
+    }
+    words
+}
+
+/// `test <expr>`: 0 when the expression holds, 1 when it does not and 2 when
+/// the expression itself is malformed.
+fn test_cmd(term: &Term, fs: Option<Cap>, k1fs: Option<Cap>, cwd: &str, rest: &str) -> i32 {
+    let words = split_words(rest);
+    test_eval(term, fs, k1fs, cwd, &words)
+}
+
+/// `[ <expr> ]`: the same expression, with the closing bracket required.
+fn bracket_cmd(term: &Term, fs: Option<Cap>, k1fs: Option<Cap>, cwd: &str, rest: &str) -> i32 {
+    let mut words = split_words(rest);
+    match words.last() {
+        Some(last) if last.as_str() == "]" => {
+            words.pop();
+        }
+        _ => {
+            term.error("[: missing closing ']'");
+            return 2;
+        }
+    }
+    test_eval(term, fs, k1fs, cwd, &words)
+}
+
+/// One expression: an optional `!`, then a string, a unary test or a binary
+/// one.  The result is 0, 1 or 2 exactly as `test` reports it.
+fn test_eval(term: &Term, fs: Option<Cap>, k1fs: Option<Cap>, cwd: &str, words: &[String]) -> i32 {
+    // A three-word expression whose middle word is a binary operator is a
+    // comparison even when its first operand is a literal `!`.
+    let negated = match words.len() {
+        3 if is_binary_op(words[1].as_str()) => false,
+        _ => words.first().map(|w| w.as_str() == "!").unwrap_or(false),
+    };
+    let words = if negated { &words[1..] } else { words };
+    let status = match words.len() {
+        // Nothing to test at all: the empty string is false.
+        0 => 1,
+        1 => i32::from(words[0].is_empty()),
+        2 => match test_unary(term, fs, k1fs, cwd, &words[0], &words[1]) {
+            Some(true) => 0,
+            Some(false) => 1,
+            None => return 2,
+        },
+        3 => match test_binary(term, &words[0], &words[1], &words[2]) {
+            Some(true) => 0,
+            Some(false) => 1,
+            None => return 2,
+        },
+        _ => {
+            term.error("test: too many arguments");
+            return 2;
+        }
+    };
+    if negated && status < 2 {
+        1 - status
+    } else {
+        status
+    }
+}
+
+/// `-z`, `-n`, `-e`, `-f` and `-d`.  `None` means the question could not be
+/// answered: an unknown operator, a path that does not resolve, or a volume
+/// the shell cannot reach.
+fn test_unary(
+    term: &Term,
+    fs: Option<Cap>,
+    k1fs: Option<Cap>,
+    cwd: &str,
+    op: &str,
+    operand: &str,
+) -> Option<bool> {
+    match op {
+        "-z" => Some(operand.is_empty()),
+        "-n" => Some(!operand.is_empty()),
+        "-e" | "-f" | "-d" => {
+            let path = match resolve(cwd, operand) {
+                Ok(path) => path,
+                Err(why) => {
+                    term.error(&format!("test: {}", why));
+                    return None;
+                }
+            };
+            match with_vol(term, fs, k1fs, path.volume, |c| c.stat(&path.native)) {
+                Some(Ok(st)) => Some(match op {
+                    "-e" => true,
+                    "-f" => !st.is_dir,
+                    _ => st.is_dir,
+                }),
+                // A path that is not there is simply not a file.
+                Some(Err(_)) => Some(false),
+                None => None,
+            }
+        }
+        _ => {
+            term.error(&format!("test: unknown unary operator '{}'", op));
+            None
+        }
+    }
+}
+
+/// `=`, `!=` and the numeric comparisons.  `None` means the expression is
+/// malformed, which `test` reports as 2.
+fn test_binary(term: &Term, left: &str, op: &str, right: &str) -> Option<bool> {
+    match op {
+        "=" | "==" => Some(left == right),
+        "!=" => Some(left != right),
+        "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" => {
+            let a = match left.parse::<i64>() {
+                Ok(n) => n,
+                Err(_) => {
+                    term.error(&format!("test: {}: not a number", left));
+                    return None;
+                }
+            };
+            let b = match right.parse::<i64>() {
+                Ok(n) => n,
+                Err(_) => {
+                    term.error(&format!("test: {}: not a number", right));
+                    return None;
+                }
+            };
+            Some(match op {
+                "-eq" => a == b,
+                "-ne" => a != b,
+                "-lt" => a < b,
+                "-le" => a <= b,
+                "-gt" => a > b,
+                _ => a >= b,
+            })
+        }
+        _ => {
+            term.error(&format!("test: unknown binary operator '{}'", op));
+            None
+        }
+    }
+}
+
+/// The operators that make a three-word expression a comparison.
+fn is_binary_op(op: &str) -> bool {
+    matches!(
+        op,
+        "=" | "==" | "!=" | "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge"
+    )
+}
+
+/// `diff <file1> <file2>`: 0 when the two files are equal line by line, 1
+/// when they differ and 2 when one of them could not be read.
+fn diff_cmd(term: &Term, fs: Option<Cap>, k1fs: Option<Cap>, cwd: &str, rest: &str) -> i32 {
+    let words = split_words(rest);
+    if words.len() != 2 {
+        term.error("usage: diff <file1> <file2>");
+        return 2;
+    }
+    let Some(left) = diff_file(term, fs, k1fs, cwd, &words[0]) else {
+        return 2;
+    };
+    let Some(right) = diff_file(term, fs, k1fs, cwd, &words[1]) else {
+        return 2;
+    };
+    if left == right {
+        return 0;
+    }
+    // Trim the lines both files share at the top and at the bottom, so the
+    // report is one hunk naming only the lines that actually changed.
+    let mut head = 0usize;
+    while head < left.len() && head < right.len() && left[head] == right[head] {
+        head += 1;
+    }
+    let mut tail = 0usize;
+    while tail < left.len() - head
+        && tail < right.len() - head
+        && left[left.len() - 1 - tail] == right[right.len() - 1 - tail]
+    {
+        tail += 1;
+    }
+    let left_mid = &left[head..left.len() - tail];
+    let right_mid = &right[head..right.len() - tail];
+    let header = if left_mid.is_empty() {
+        format!("{}a{}", head, diff_range(head + 1, head + right_mid.len()))
+    } else if right_mid.is_empty() {
+        format!("{}d{}", diff_range(head + 1, head + left_mid.len()), head)
+    } else {
+        format!(
+            "{}c{}",
+            diff_range(head + 1, head + left_mid.len()),
+            diff_range(head + 1, head + right_mid.len())
+        )
+    };
+    term.line(&header);
+    for line in left_mid {
+        term.line(&format!("< {}", line));
+    }
+    if !left_mid.is_empty() && !right_mid.is_empty() {
+        term.line("---");
+    }
+    for line in right_mid {
+        term.line(&format!("> {}", line));
+    }
+    1
+}
+
+/// Every line of one side of a `diff`, or a report.
+fn diff_file(
+    term: &Term,
+    fs: Option<Cap>,
+    k1fs: Option<Cap>,
+    cwd: &str,
+    name: &str,
+) -> Option<Vec<String>> {
+    let Some(path) = path_or_report(term, "diff", cwd, name) else {
+        return None;
+    };
+    let result = with_vol(term, fs, k1fs, path.volume, |c| {
+        read_up_to(c, &path.native, DIFF_LIMIT)
+    });
+    match result {
+        Some(Ok(preview)) => {
+            if preview.truncated {
+                term.error(&format!(
+                    "diff: {}: file too large to compare",
+                    path.virtual_path
+                ));
+                return None;
+            }
+            let text = String::from_utf8_lossy(&preview.bytes);
+            Some(text.lines().map(String::from).collect())
+        }
+        Some(Err(e)) => {
+            report_io(term, "diff", &path.virtual_path, e);
+            None
+        }
+        None => None,
+    }
+}
+
+/// One side of a hunk header: `2` for a single line, `2,5` for a range.
+fn diff_range(first: usize, last: usize) -> String {
+    if first == last {
+        format!("{}", first)
+    } else {
+        format!("{},{}", first, last)
+    }
+}
+
+/// `basename <path> [suffix]`: the last component of a path, without the
+/// suffix when that suffix is present and leaves something behind.
+fn basename_cmd(term: &Term, rest: &str) -> i32 {
+    let words = split_words(rest);
+    if words.is_empty() || words.len() > 2 {
+        term.error("usage: basename <path> [suffix]");
+        return 2;
+    }
+    let mut name = basename_of(&words[0]);
+    if let Some(suffix) = words.get(1) {
+        if !suffix.is_empty() && name.len() > suffix.len() && name.ends_with(suffix.as_str()) {
+            let cut = name.len() - suffix.len();
+            name.truncate(cut);
+        }
+    }
+    term.line(&name);
+    0
+}
+
+/// The last component of a path: `a/b/` and `/a/b` both give `b`, and a path
+/// made of nothing but slashes gives `/`.
+fn basename_of(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return if path.is_empty() {
+            String::new()
+        } else {
+            String::from("/")
+        };
+    }
+    match trimmed.rfind('/') {
+        Some(i) => String::from(&trimmed[i + 1..]),
+        None => String::from(trimmed),
+    }
+}
+
+/// `dirname <path>`: everything before the last component.
+fn dirname_cmd(term: &Term, rest: &str) -> i32 {
+    let words = split_words(rest);
+    if words.len() != 1 {
+        term.error("usage: dirname <path>");
+        return 2;
+    }
+    term.line(&dirname_of(&words[0]));
+    0
+}
+
+/// The directory part of a path: `/usr/lib` gives `/usr`, `usr` gives `.`
+/// and `/` gives `/`.
+fn dirname_of(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return if path.is_empty() {
+            String::from(".")
+        } else {
+            String::from("/")
+        };
+    }
+    match trimmed.rfind('/') {
+        Some(i) => {
+            let head = trimmed[..i].trim_end_matches('/');
+            if head.is_empty() {
+                String::from("/")
+            } else {
+                String::from(head)
+            }
+        }
+        None => String::from("."),
+    }
+}
+
+/// `source <file>`: run the lines of a script from `/` or `/k1fs` exactly as
+/// if they had been typed.  The status is that of the last line that ran.
+fn source_cmd(
+    term: &Term,
+    fs: Option<Cap>,
+    k1fs: Option<Cap>,
+    net: Option<Cap>,
+    control: Option<Cap>,
+    cwd: &mut String,
+    env: &mut Vec<(String, String)>,
+    rest: &str,
+    depth: usize,
+) -> i32 {
+    let words = split_words(rest);
+    if words.len() != 1 {
+        term.error("usage: source <file>");
+        return 2;
+    }
+    if depth >= SOURCE_MAX_DEPTH {
+        term.error("source: too deeply nested");
+        return 2;
+    }
+    let Some(path) = path_or_report(term, "source", cwd, &words[0]) else {
+        return 2;
+    };
+    let result = with_vol(term, fs, k1fs, path.volume, |c| {
+        read_up_to(c, &path.native, SOURCE_LIMIT)
+    });
+    let preview = match result {
+        Some(Ok(preview)) => preview,
+        Some(Err(e)) => {
+            report_io(term, "source", &path.virtual_path, e);
+            return 2;
+        }
+        None => return 2,
+    };
+    if preview.truncated {
+        term.error(&format!("source: {}: script too large", path.virtual_path));
+        return 2;
+    }
+    let text = String::from_utf8_lossy(&preview.bytes).into_owned();
+    let mut status = 0;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        status = dispatch(term, fs, k1fs, net, control, cwd, env, line, depth + 1);
+    }
+    status
 }

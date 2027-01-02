@@ -3,19 +3,17 @@
 #include <string.h>
 #include <time.h>
 #include <k1k.h>
+#include "stdio_file.h"
 
 int k1kc_vsnprintf(char *buf, size_t cap, const char *fmt, va_list ap);
 
 /* A stream is the console (output), the keyboard (input) or a file that was read
    whole into memory when it was opened: the file service takes one client at a
-   time, so nothing keeps a connection to it between calls. */
-struct K1KFile {
-    int kind;                 /* 0 stdin, 1 stdout, 2 stderr, 3 file in memory */
-    unsigned char *data;
-    size_t len, pos;
-    int eof;
-};
-static FILE in_f = { 0, NULL, 0, 0, 0 }, out_f = { 1, NULL, 0, 0, 0 }, err_f = { 2, NULL, 0, 0, 0 };
+   time, so nothing keeps a connection to it between calls.  The stream object
+   itself lives in stdio_file.h, shared with stream.c, which owns positioning,
+   pushback and the error indicator. */
+static FILE in_f = { 0, NULL, 0, 0, 0, 0, -1 }, out_f = { 1, NULL, 0, 0, 0, 0, -1 },
+              err_f = { 2, NULL, 0, 0, 0, 0, -1 };
 FILE *stdin = &in_f, *stdout = &out_f, *stderr = &err_f;
 
 clock_t clock(void) { return (clock_t)k1kc_uptime_ms(); }
@@ -80,6 +78,8 @@ int puts(const char *s) {
 int fflush(FILE *f) { (void)f; return 0; }
 
 int fgetc(FILE *f) {
+    int pushed;
+    if (k1k_stream_pop(f, &pushed)) return pushed;
     if (f->kind == 0) {
         int k = k1kc_getkey();
         if (k < 0) { f->eof = 1; return EOF; }
@@ -87,7 +87,8 @@ int fgetc(FILE *f) {
         if (k == '\n' || (k >= 0x20 && k < 0x7f)) k1kc_write(1, &(char){ (char)k }, 1);   /* the terminal does no echo of its own */
         return k;
     }
-    if (f->kind != 3 || f->pos >= f->len) { f->eof = 1; return EOF; }
+    if (f->kind != 3) { f->eof = 1; f->err = 1; return EOF; }
+    if (f->pos >= f->len) { f->eof = 1; return EOF; }
     return f->data[f->pos++];
 }
 int getchar(void) { return fgetc(stdin); }
@@ -104,8 +105,12 @@ char *fgets(char *buf, int n, FILE *f) {
     return buf;
 }
 size_t fread(void *p, size_t size, size_t n, FILE *f) {
-    if (f->kind != 3 || !size) return 0;
-    size_t want = size * n, have = f->len - f->pos;
+    size_t want, have;
+    if (!size) return 0;
+    if (f->kind != 3) { f->err = 1; return 0; }
+    if (f->pos >= f->len) { f->eof = 1; return 0; }
+    want = size * n;
+    have = f->len - f->pos;
     if (want > have) { want = have; f->eof = 1; }
     memcpy(p, f->data + f->pos, want);
     f->pos += want;
@@ -114,11 +119,19 @@ size_t fread(void *p, size_t size, size_t n, FILE *f) {
 int feof(FILE *f) { return f->eof; }
 long ftell(FILE *f) { return f->kind == 3 ? (long)f->pos : -1; }
 
+/* Positioning, pushback and the error indicator live in stream.c; these are
+   the names <stdio.h> promises. */
+int fseek(FILE *f, long offset, int whence) { return k1k_stream_seek(f, offset, whence); }
+void rewind(FILE *f) { k1k_stream_rewind(f); }
+int ferror(FILE *f) { return k1k_stream_ferror(f); }
+void clearerr(FILE *f) { k1k_stream_clearerr(f); }
+int ungetc(int c, FILE *f) { return k1k_stream_ungetc(c, f); }
+
 FILE *fopen(const char *path, const char *mode) {
     if (mode[0] != 'r') return NULL;   /* the file service is read-only */
     FILE *f = malloc(sizeof *f);
     if (!f) return NULL;
-    f->kind = 3; f->pos = 0; f->eof = 0;
+    f->kind = 3; f->pos = 0; f->eof = 0; f->err = 0; f->ungot = -1;
     if (k1kc_load(path, strlen(path), &f->data, &f->len) != 0) { free(f); return NULL; }
     return f;
 }

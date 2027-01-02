@@ -58,7 +58,7 @@ wait_for_new() { # wait_for_new <fixed string> <byte offset> <seconds>
 }
 
 key() { echo "sendkey $1" | socat - "UNIX-CONNECT:$MON" >/dev/null 2>&1; sleep 0.12; }
-type_line() {   # type_line <text>: letters, digits, space, / . -
+type_line() {   # type_line <text>: letters, digits, space, / . - and the v9 operators
     text="$1"
     while [ -n "$text" ]; do
         c="${text%"${text#?}"}"; text="${text#?}"
@@ -69,6 +69,15 @@ type_line() {   # type_line <text>: letters, digits, space, / . -
             '=') key equal ;;
             '_') key shift-minus ;;
             '$') key shift-4 ;;
+            ';') key semicolon ;;
+            '&') key shift-7 ;;
+            '!') key shift-1 ;;
+            '#') key shift-3 ;;
+            '?') key shift-slash ;;
+            '[') key bracket_left ;;
+            ']') key bracket_right ;;
+            '"') key shift-apostrophe ;;
+            "'") key apostrophe ;;
             [A-Z])
                 lower="$(printf '%s' "$c" | tr 'A-Z' 'a-z')"
                 key "shift-$lower"
@@ -94,6 +103,13 @@ expect_new_line() {
 }
 expect_not_new() {
     if new_log | grep -qF -- "$1"; then
+        fail "$2"
+    fi
+}
+# The keyboard echoes what is typed, so a negative check has to match a whole
+# output line rather than a fragment of the command that produced it.
+expect_not_new_line() {
+    if new_log | tr -d '\r' | grep -qFx -- "$1"; then
         fail "$2"
     fi
 }
@@ -206,6 +222,12 @@ if [ -n "$K1FS_DISK" ]; then
     expect_new 'chello: argv[1]=k1k-arg1' "run did not pass arguments to argv"
     expect_new 'exited with 0' "run /SVC/CHELLO.ELF with arguments did not exit with 0"
     echo "ok: run passes arguments to the program"
+
+    run_cmd "echo echo from-k1fs > /k1fs/v9.sh"
+    run_cmd "source /k1fs/v9.sh"
+    expect_new_line 'from-k1fs' "source did not run a script from /k1fs"
+    run_cmd "rm /k1fs/v9.sh"
+    echo "ok: source reads a script from /k1fs"
 else
     echo "ok: K1FS checks skipped (set K1FS_DISK to enable them)"
 fi
@@ -343,4 +365,121 @@ run_cmd "dmesg 5"
 expect_new ']' "dmesg did not print kernel log entries"
 echo "ok: dmesg"
 
+# --- lists, exit status, test / [ / diff / basename / dirname and source
+# (shell v9) ---
+run_cmd "true && echo and-ok"
+expect_new_line 'and-ok' "&& did not run the next command after a success"
+run_cmd "false && echo and-bad"
+expect_not_new_line 'and-bad' "&& ran the next command after a failure"
+run_cmd "false || echo or-ok"
+expect_new_line 'or-ok' "|| did not run the next command after a failure"
+run_cmd "true || echo or-bad"
+expect_not_new_line 'or-bad' "|| ran the next command after a success"
+run_cmd "echo one ; echo two"
+expect_new_line 'one' "; did not run the first command"
+expect_new_line 'two' "; did not run the second command"
+echo "ok: ; && || lists"
+
+run_cmd "true ; echo \$?"
+expect_new_line '0' "\$? did not expand to 0 after a success"
+run_cmd "false ; echo \$?"
+expect_new_line '1' "\$? did not expand to 1 after a failure"
+run_cmd "nosuchthing ; echo \$?"
+expect_new_line '127' "\$? did not expand to 127 after an unknown command"
+run_cmd "cat /NOPE.TXT ; echo \$?"
+expect_new_line '1' "\$? did not expand to 1 after a failed built-in"
+run_cmd "run /SVC/CHELLO.ELF ; echo \$?"
+expect_new_line '0' "run did not report the exit status of the program"
+run_cmd "run /SVC/CHELLO.ELF && echo run-ok"
+expect_new_line 'run-ok' "&& did not run after a program that exited with 0"
+run_cmd "run /SVC/NOPE.ELF || echo run-failed"
+expect_new_line 'run-failed' "|| did not run after a program that could not be started"
+echo "ok: \$? carries the real exit status"
+
+run_cmd "test -f /README.TXT ; echo \$? ; test -f /NOPE.TXT ; echo \$?"
+expect_new_line '0' "test -f on an existing file did not report 0"
+expect_new_line '1' "test -f on a missing file did not report 1"
+run_cmd "test -d /SVC ; echo \$? ; test -d /README.TXT ; echo \$?"
+expect_new_line '0' "test -d on a directory did not report 0"
+expect_new_line '1' "test -d on a file did not report 1"
+run_cmd "test -e /README.TXT ; echo \$? ; test -n abc ; echo \$? ; test -z abc ; echo \$?"
+expect_new_line '0' "test -e on an existing path did not report 0"
+expect_new_line '1' "test -z on a non-empty string did not report 1"
+run_cmd "test a = a ; echo \$? ; test a != b ; echo \$?"
+expect_new_line '0' "test = and != did not report 0"
+run_cmd "test 2 -eq 2 ; echo \$? ; test 2 -ne 2 ; echo \$?"
+expect_new_line '0' "test -eq did not report 0"
+expect_new_line '1' "test -ne did not report 1"
+run_cmd "test 2 -lt 3 ; echo \$? ; test 3 -le 2 ; echo \$?"
+expect_new_line '0' "test -lt did not report 0 for 2 < 3"
+expect_new_line '1' "test -le did not report 1 for 3 <= 2"
+run_cmd "test 3 -gt 2 ; echo \$? ; test 2 -ge 3 ; echo \$?"
+expect_new_line '0' "test -gt did not report 0 for 3 > 2"
+expect_new_line '1' "test -ge did not report 1 for 2 >= 3"
+run_cmd "test ! -f /NOPE.TXT ; echo \$?"
+expect_new_line '0' "test ! did not negate a false test"
+run_cmd "[ -f /README.TXT ] ; echo \$?"
+expect_new_line '0' "[ -f ] on an existing file did not report 0"
+run_cmd "[ ! -d /SVC ] ; echo \$?"
+expect_new_line '1' "[ ! -d ] did not negate a true test"
+run_cmd "[ -f /README.TXT ; echo \$?"
+expect_new_line '2' "[ without a closing bracket did not report 2"
+echo "ok: test and [ ]"
+
+run_cmd "diff /README.TXT /README.TXT ; echo \$?"
+expect_new_line '0' "diff of a file with itself did not report 0"
+run_cmd "diff /README.TXT /SVC/MANIFEST.TXT ; echo \$?"
+expect_new_line '1' "diff of two different files did not report 1"
+run_cmd "write /V9A.TXT alpha"
+run_cmd "write /V9B.TXT beta"
+run_cmd "diff /V9A.TXT /V9B.TXT ; echo \$?"
+expect_new_line '1' "diff of two different files did not report 1"
+expect_new '< alpha' "diff did not print the left side"
+expect_new '> beta' "diff did not print the right side"
+run_cmd "write /V9B.TXT alpha"
+run_cmd "diff /V9A.TXT /V9B.TXT ; echo \$?"
+expect_new_line '0' "diff of two equal files did not report 0"
+run_cmd "diff /V9A.TXT /NOPE.TXT ; echo \$?"
+expect_new_line '2' "diff with a missing file did not report 2"
+echo "ok: diff reports 0, 1 and 2"
+
+run_cmd "basename /SVC/SH.ELF"
+expect_new_line 'SH.ELF' "basename did not print the last component"
+run_cmd "basename /SVC/SH.ELF .ELF"
+expect_new_line 'SH' "basename did not strip the suffix"
+run_cmd "dirname /SVC/SH.ELF"
+expect_new_line '/SVC' "dirname did not print the directory part"
+run_cmd "dirname SH.ELF"
+expect_new_line '.' "dirname of a bare name did not print ."
+echo "ok: basename and dirname"
+
+run_cmd "echo visible # a trailing comment"
+expect_new_line 'visible' "a trailing comment was not dropped"
+run_cmd "# a whole-line comment"
+expect_not_new 'not a built-in command' "a comment line was run as a command"
+echo "ok: # comments"
+
+run_cmd "echo echo sourced-one > /V9.SH"
+run_cmd "echo echo sourced-two >> /V9.SH"
+run_cmd "source /V9.SH"
+expect_new_line 'sourced-one' "source did not run the first line of the script"
+expect_new_line 'sourced-two' "source did not run the second line of the script"
+run_cmd "echo \"test -f /README.TXT && echo found-it\" > /V9L.SH"
+run_cmd "source /V9L.SH"
+expect_new_line 'found-it' "source did not run a list inside a script"
+run_cmd "source /NOPE.TXT ; echo \$?"
+expect_new_line '2' "source of a missing file did not report 2"
+run_cmd "rm /V9A.TXT"
+run_cmd "rm /V9B.TXT"
+run_cmd "rm /V9.SH"
+run_cmd "rm /V9L.SH"
+echo "ok: source runs a script line by line"
+
+run_cmd "which test"
+expect_new_line 'builtin: test' "which did not report test as a built-in"
+run_cmd "which source"
+expect_new_line 'builtin: source' "which did not report source as a built-in"
+echo "ok: which knows the v9 built-ins"
+
 echo "shell-test: all passed"
+

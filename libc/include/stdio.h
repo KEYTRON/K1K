@@ -28,5 +28,23 @@ FILE *fopen(const char *path, const char *mode);
 int fclose(FILE *f);
 int feof(FILE *f);
 long ftell(FILE *f);
+/* POSIX v5: positioning, pushback and the error indicator.  A file stream is
+   a window onto memory, so fseek() refuses a position outside the file and
+   ungetc() promises exactly one byte of pushback. */
+#ifndef SEEK_SET
+#define SEEK_SET 0
+#define SEEK_CUR 1
+#define SEEK_END 2
+#endif
+int fseek(FILE *f, long offset, int whence);
+void rewind(FILE *f);
+int ferror(FILE *f);
+void clearerr(FILE *f);
+int ungetc(int c, FILE *f);
+/* POSIX v5: formatted input from a string.  Supports %d %i %u %o %x %X with
+   the h, hh, l and ll modifiers, %s, %c, %[set], %n and %%, a field width and
+   suppression with '*'. */
+int sscanf(const char *str, const char *fmt, ...);
+int vsscanf(const char *str, const char *fmt, va_list ap);
 int rename(const char *old_path, const char *new_path);
 #endif

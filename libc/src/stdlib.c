@@ -83,39 +83,8 @@ _Noreturn void abort(void) { k1kc_exit(134); }
 int abs(int x) { return x < 0 ? -x : x; }
 long labs(long x) { return x < 0 ? -x : x; }
 
-unsigned long strtoul(const char *s, char **end, int base) {
-    const char *p = s;
-    while (isspace((unsigned char)*p)) p++;
-    int neg = 0;
-    if (*p == '+' || *p == '-') neg = *p++ == '-';
-    if ((base == 0 || base == 16) && p[0] == '0' && (p[1] == 'x' || p[1] == 'X') && isxdigit((unsigned char)p[2])) {
-        p += 2; base = 16;
-    } else if (base == 0) {
-        base = p[0] == '0' ? 8 : 10;
-    }
-    unsigned long v = 0; int any = 0, over = 0;
-    for (;; p++) {
-        int c = (unsigned char)*p, d;
-        if (isdigit(c)) d = c - '0';
-        else if (isalpha(c)) d = tolower(c) - 'a' + 10;
-        else break;
-        if (d >= base) break;
-        any = 1;
-        if (v > (ULONG_MAX - d) / base) over = 1; else v = v * base + d;
-    }
-    if (end) *end = (char *)(any ? p : s);
-    if (over) { errno = ERANGE; return ULONG_MAX; }
-    return neg ? -v : v;
-}
-long strtol(const char *s, char **end, int base) {
-    const char *p = s;
-    while (isspace((unsigned char)*p)) p++;
-    int neg = *p == '-';
-    unsigned long v = strtoul(s, end, base);
-    if (neg) { if (v > (unsigned long)LONG_MAX + 1) { errno = ERANGE; return LONG_MIN; } return -(long)v; }
-    if (v > (unsigned long)LONG_MAX) { errno = ERANGE; return LONG_MAX; }
-    return (long)v;
-}
+/* strtol, strtoul, strtoll and strtoull live in strtol.c, so the host unit
+   test can compile them without the K1K heap and the file service. */
 int atoi(const char *s) { return (int)strtol(s, NULL, 10); }
 long atol(const char *s) { return strtol(s, NULL, 10); }
 
