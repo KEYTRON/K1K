@@ -95,7 +95,7 @@ WARP_SRC := $(if $(strip $(WARP_SRC)),$(WARP_SRC),$(abspath $(CURDIR)/../WARP))
 WARP_VENDOR = $(WARP_SRC)/src/vendor
 WARP_CRYPTO = $(BUILD)/warp/monocypher.o $(BUILD)/warp/monocypher-ed25519.o
 
-$(BUILD)/libc/%.o: libc/src/%.c $(shell find libc/include -name '*.h')
+$(BUILD)/libc/%.o: libc/src/%.c $(shell find libc/include libc/src -name '*.h')
 	@mkdir -p $(BUILD)/libc
 	$(CC_K1K) $(CFLAGS_K1K) -c $< -o $@
 
@@ -181,6 +181,8 @@ test-libc:
 	$(BUILD)/libc/posix-v3-test
 	cc -O1 -Wall -Wextra -idirafter libc/include -o $(BUILD)/libc/posix-v4-test libc/tests/posix-v4-test.c
 	$(BUILD)/libc/posix-v4-test
+	cc -O1 -Wall -Wextra -o $(BUILD)/libc/posix-v5-test libc/tests/posix-v5-test.c
+	$(BUILD)/libc/posix-v5-test
 
 # FAT disk image: /SVC holds the service images and the manifest that says
 # which of them to start, with what capabilities. WARP stages /SVC: each service is

@@ -16,6 +16,8 @@ extern int errno;
 #define EINVAL 22
 #define ENOSPC 28
 #define ERANGE 34
+/* A stream or descriptor that cannot be repositioned. */
+#define ESPIPE 29
 #define ENOTEMPTY 39
 #define EAGAIN 11
 #define EWOULDBLOCK EAGAIN
